@@ -526,6 +526,25 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(persisted.sshProxyTargets, state.sshProxyTargets)
     }
 
+    /// 用户真机 2026-11-29：有 SSH 规则、~/.ssh/config 是符号链接，开代理报「内核启动失败」。
+    /// 现在写入失败只留一条告警，代理照常开起来。
+    func testStartWithUnwritableSSHConfigStillRunsAndWarns() async throws {
+        let sshManager = RecordingSSHProxyConfigManager(failOnNonEmpty: true)
+        let fixture = try await makeRunningFixture(
+            sshProxyTargets: [SSHProxyTarget(address: "203.0.113.10", port: 2_222)],
+            sshProxyConfigManager: sshManager
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        XCTAssertEqual(fixture.state.status, .on)
+        XCTAssertNil(fixture.state.errorMessage)
+        XCTAssertEqual(
+            fixture.state.warnings.filter { $0.hasPrefix(AppState.sshProxyWarningPrefix) }.count, 1
+        )
+        let calls = await sshManager.values()
+        XCTAssertTrue(calls.contains { !$0.targets.isEmpty })
+    }
+
     func testRunningSSHProxyTargetInstallsAfterReloadAndRemovesOnStop() async throws {
         let sshManager = RecordingSSHProxyConfigManager()
         let fixture = try await makeRunningFixture(sshProxyConfigManager: sshManager)
@@ -545,7 +564,9 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(fixture.state.status, .off)
     }
 
-    func testTUNSSHProxyConfigFailureRollsBackThroughPrivilegedRuntime() async throws {
+    /// SSH 规则写不进 ~/.ssh/config（如它是指向 dotfiles 的符号链接）只告警：规则照存、代理不动。
+    /// 2026-11-29 前是整次分流应用回滚，用户在链接下连规则都加不上。
+    func testTUNSSHProxyConfigFailureOnlyWarnsAndKeepsRuntime() async throws {
         let sshManager = RecordingSSHProxyConfigManager(failOnNonEmpty: true)
         let fixture = try await makeModeFixture(
             initialMode: .tun,
@@ -555,8 +576,10 @@ final class AppStateTests: XCTestCase {
 
         let added = await fixture.state.upsertSSHProxyTarget(address: "203.0.113.10", port: 2_222)
 
-        XCTAssertFalse(added)
-        XCTAssertTrue(fixture.state.sshProxyTargets.isEmpty)
+        XCTAssertTrue(added)
+        XCTAssertEqual(fixture.state.sshProxyTargets, [SSHProxyTarget(address: "203.0.113.10", port: 2_222)])
+        XCTAssertTrue(fixture.state.warnings.contains { $0.hasPrefix(AppState.sshProxyWarningPrefix) })
+        XCTAssertNil(fixture.state.errorMessage)
         XCTAssertEqual(fixture.state.status, .on)
         let tunIsActive = await fixture.privileged.isActive()
         let userCorePID = await fixture.core.currentPID

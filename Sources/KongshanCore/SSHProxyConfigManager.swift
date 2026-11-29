@@ -14,7 +14,7 @@ public enum SSHProxyConfigError: Error, LocalizedError {
         switch self {
         case .missingRelayPort: "SSH 代理规则缺少本地 relay 端口"
         case .unterminatedManagedBlock: "~/.ssh/config 中的空山托管标记不完整，已停止修改"
-        case let .symbolicLink(url): "SSH 配置路径是符号链接，为避免覆盖链接目标已停止修改：\(url.path)"
+        case let .symbolicLink(url): "\(url.path) 是符号链接，kongshan 不修改它"
         }
     }
 }

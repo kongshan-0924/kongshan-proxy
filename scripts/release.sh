@@ -81,6 +81,7 @@ prepare_remote() {
     local remote=kongshan-test/src
     source "$project_dir/scripts/remote_lib.sh"
     kongshan_remote_setup "$host" || fail "连不上 $host"
+    host=$kongshan_host
     local expected=$(version)
     print -- "同步代码到 $host:$remote"
     rsync -e "$kongshan_rsh" -a --delete --exclude .git --exclude .build --exclude dist --exclude .vscode \

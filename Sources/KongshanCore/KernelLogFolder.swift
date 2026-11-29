@@ -87,6 +87,8 @@ public struct KernelLogFolder: Sendable {
 
     /// 喂入一行（不含换行符），返回应当落盘的行。
     public mutating func process(_ line: String, at date: Date) -> [String] {
+        // 「找不到进程」不落盘，也不计入折叠统计，见 `isProcessLookupNoise`。
+        if Self.isProcessLookupNoise(line) { return [] }
         let plain = Self.stripANSI(line)
         let perConnection = Self.isPerConnection(plain)
         let failure = perConnection && Self.isFailure(plain)
@@ -178,6 +180,16 @@ public struct KernelLogFolder: Sendable {
     }
 
     // MARK: - 行分类（internal：单测直接覆盖）
+
+    /// 内核查不到连接所属进程时逐条打的提示：`router: failed to search process: process not found`。
+    ///
+    /// 系统代理的流量先进 kongshan 的本地中转、再由中转连内核，内核看到的来源全是本机中转，
+    /// 每条连接查一次、每次都查不到——真机 2026-11-17～20 系统代理日志 58,885 行里占 10,418 行（18%），
+    /// 没有一行查到。配置里没有按进程的规则，这句对分流和排障都没有信息量，只是把有用的行冲走得更快。
+    /// 只认「process not found」这一种；权限不足等其他查找失败照常保留。
+    public static func isProcessLookupNoise(_ text: String) -> Bool {
+        text.hasSuffix("failed to search process: process not found")
+    }
 
     /// 去掉 ANSI 颜色码。内核输出到管道时带颜色，连接 ID 本身也会被着色
     /// （`[\e[38;5;217m101789385\e[0m 513ms]`），不先去掉就认不出连接行。

@@ -50,6 +50,7 @@ output=${2:-$(vendor_path $arch)}
 if [[ $build_host != local ]]; then
     source "$project_dir/scripts/remote_lib.sh"
     kongshan_remote_setup "$build_host"
+    build_host=$kongshan_host
     "${kongshan_ssh[@]}" "$build_host" 'mkdir -p ~/build/kongshan ~/build/out'
     rsync -e "$kongshan_rsh" -a --delete scripts Kernel "$build_host:build/kongshan/"
     "${kongshan_ssh[@]}" "$build_host" "cd ~/build/kongshan && KONGSHAN_BUILD_HOST=local KONGSHAN_SINGBOX_TEST=${KONGSHAN_SINGBOX_TEST:-0} zsh scripts/build_sing_box.sh $arch ~/build/out/sing-box-$arch"

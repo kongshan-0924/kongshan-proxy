@@ -22,6 +22,7 @@ remote=kongshan-test/src
 
 source scripts/remote_lib.sh
 kongshan_remote_setup "$host"
+host=$kongshan_host
 # 与 release.sh prepare-remote 同规则：amd64 内核不入库，--delete 时必须排除，否则会删掉构建机上钉住的那份
 # （2026-11-09 从工作区同步到 iMac 时删过一次，127 例测试因此失败）。本机有就单独带过去。
 rsync -e "$kongshan_rsh" -a --delete --exclude .git --exclude .build --exclude dist --exclude .vscode \

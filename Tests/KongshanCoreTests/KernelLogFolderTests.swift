@@ -45,6 +45,23 @@ final class KernelLogFolderTests: XCTestCase {
     }
 
     /// 广告拦截每命中一次就是一条 `operation not permitted`；算成失败会让正常浏览也触发折叠。
+    /// 系统代理下每条连接都有一句「找不到进程」（真机占日志 18%）：不落盘；别的查找失败照常留。
+    func testProcessNotFoundNoiseIsDroppedButOtherLookupErrorsAreKept() {
+        let noise = "\(stamp(0)) \u{1B}[36mINFO\u{1B}[0m [\u{1B}[38;5;195m2829850291\u{1B}[0m 3ms] "
+            + "router: failed to search process: process not found"
+        let denied = "\(stamp(1)) \u{1B}[36mINFO\u{1B}[0m [\u{1B}[38;5;195m2829850292\u{1B}[0m 3ms] "
+            + "router: failed to search process: operation not permitted"
+        XCTAssertTrue(KernelLogFolder.isProcessLookupNoise(noise))
+        XCTAssertTrue(KernelLogFolder.isProcessLookupNoise("[1 0ms] router: failed to search process: process not found"))
+        XCTAssertFalse(KernelLogFolder.isProcessLookupNoise(denied))
+        XCTAssertFalse(KernelLogFolder.isProcessLookupNoise(attemptLine(id: 1, at: 0)))
+
+        var folder = KernelLogFolder(timeZone: utc8)
+        XCTAssertEqual(folder.process(noise, at: origin), [])
+        XCTAssertEqual(folder.process(denied, at: origin.addingTimeInterval(1)), [denied])
+        XCTAssertEqual(folder.process(attemptLine(id: 2, at: 2), at: origin.addingTimeInterval(2)), [attemptLine(id: 2, at: 2)])
+    }
+
     func testRuleRejectionsAndCancellationsAreNotFailures() {
         let reject = "\(stamp(0)) ERROR [12 8ms] connection: open connection to ads.example.invalid:443 "
             + "using outbound/block[reject]: operation not permitted"

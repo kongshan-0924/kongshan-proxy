@@ -1391,10 +1391,7 @@ final class AppState {
                 guard let relayPort else { throw AppStateError.missingRuntimeState }
                 proxyRelay.setTarget(port: runtime.mixedPort)
                 await startLANSharingIfNeeded()
-                try await sshProxyConfigManager.apply(
-                    targets: routingSettings.sshProxyTargets,
-                    relayPort: relayPort
-                )
+                await applySSHProxyTargets(routingSettings.sshProxyTargets, relayPort: relayPort)
             }
             if usesSystemProxy {
                 guard let relayPort else { throw AppStateError.missingRuntimeState }
@@ -3472,25 +3469,7 @@ final class AppState {
 
             if needsRelay, let relayPort {
                 proxyRelay.setTarget(port: runtime.mixedPort)
-                do {
-                    try await sshProxyConfigManager.apply(targets: settings.sshProxyTargets, relayPort: relayPort)
-                } catch {
-                    await restoreOldSystemConfiguration(
-                        config: oldConfig,
-                        client: client,
-                        updateError: error,
-                        operation: operation
-                    )
-                    if status == .on {
-                        proxyRelay.setTarget(port: runtime.mixedPort)
-                        try? await sshProxyConfigManager.apply(
-                            targets: oldSettings.sshProxyTargets,
-                            relayPort: preferredRelayPort
-                        )
-                    }
-                    if !previouslyNeededRelay { proxyRelay.stop() }
-                    return false
-                }
+                await applySSHProxyTargets(settings.sshProxyTargets, relayPort: relayPort)
             } else {
                 do {
                     try await sshProxyConfigManager.apply(targets: [], relayPort: nil)
@@ -4782,7 +4761,24 @@ final class AppState {
             preferredRelayPort = relayPort
             try? await persistSettings()
         }
-        try await sshProxyConfigManager.apply(targets: targets, relayPort: relayPort)
+        await applySSHProxyTargets(targets, relayPort: relayPort)
+    }
+
+    static let sshProxyWarningPrefix = "SSH 代理规则未生效，代理照常运行："
+
+    /// 写入 SSH 代理规则（~/.ssh/config 顶部的 Include 段与 kongshan-proxy.conf）。
+    ///
+    /// **写不进去只告警，不拖垮代理**：它只影响「连那几台机器的 ssh 走不走代理」，不是代理本身的前置条件。
+    /// 2026-11-29 用户把 ~/.ssh/config 改成指向 dotfiles 的符号链接做两台同步，管理器按设计拒绝改链接、抛错，
+    /// 原先启动路径直接 `try`，整个代理起不来；用户决定只告警，也不去改那个链接（方案 C）。
+    private func applySSHProxyTargets(_ targets: [SSHProxyTarget], relayPort: UInt16) async {
+        do {
+            try await sshProxyConfigManager.apply(targets: targets, relayPort: relayPort)
+            clearWarnings(withPrefix: Self.sshProxyWarningPrefix)
+        } catch {
+            clearWarnings(withPrefix: Self.sshProxyWarningPrefix)
+            appendWarning(Self.sshProxyWarningPrefix + error.localizedDescription)
+        }
     }
 
     private func restoreOldSystemConfiguration(
@@ -5139,6 +5135,9 @@ final class AppState {
     func receiveLog(_ entry: CoreLogEntry) {
         logRetryDelay = 2
         logLinesSinceDiagnosticsTick += 1
+        // 「找不到进程」不进日志页也不进落盘副本：系统代理下每条连接都有一句，没有信息量。
+        // 每分钟行数仍按内核实际推送的算（上一行），指标口径不变。
+        if KernelLogFolder.isProcessLookupNoise(entry.message) { return }
         mirrorTUNLogIfNeeded(entry)
         // 日志页关着时走廉价路径：先用最便宜的判据挡掉绝大多数行，命中了才解析。
         // 这条流为了留证而常开，不该顺带把 CPU 也常开——`LiveLogEntry` 每行要分配一个 UUID

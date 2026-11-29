@@ -66,6 +66,24 @@ final class DetectorInputAlwaysOnTests: XCTestCase {
         XCTAssertFalse(state.liveLogs.isEmpty, "日志页开着时行必须显示出来")
     }
 
+    /// 「找不到进程」不上日志页（系统代理下每条连接一句，真机占 18%），其余行照常显示。
+    func testProcessNotFoundNoiseIsNotShownOnLogPage() async {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = makeState(root: root)
+        state.startLogMonitoring()
+
+        state.receiveLog(CoreLogEntry(
+            level: .info,
+            message: "[2829850291 3ms] router: failed to search process: process not found",
+            receivedAt: Date()
+        ))
+        state.receiveLog(failureEntry("api.example.invalid:443"))
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(state.liveLogs.count, 1)
+        XCTAssertFalse(state.liveLogs.contains { $0.entry.message.contains("failed to search process") })
+    }
+
     func testOccludedLogPageDoesNotPublishButStillDetectsFailures() async {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
