@@ -21,10 +21,10 @@ final class SidebarShortcutTests: XCTestCase {
         XCTAssertNil(SidebarPage.shortcutKey(at: -1), "负索引同样不能构造")
     }
 
-    /// 2026-09-17 信息架构重构：10 页 → 8 页，⌘1~⌘8 全覆盖。
+    /// 2026-09-17 信息架构重构：10 页 → 8 页，⌘1~⌘8 全覆盖；2026-12-07 加「AI 分流测试」成 9 页，⌘1~⌘9 正好用满。
     /// 这条仍守着「别让页数悄悄爬过 9」——超出的页拿不到快捷键。
     func testPageCountStaysWithinShortcutRange() {
-        XCTAssertEqual(SidebarPage.allCases.count, 8)
+        XCTAssertEqual(SidebarPage.allCases.count, 9)
         XCTAssertLessThanOrEqual(
             SidebarPage.allCases.count, 9,
             "超过 9 页就有页面拿不到 ⌘N；要么合并，要么显式接受并改这条断言"

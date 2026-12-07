@@ -16,6 +16,7 @@ enum SidebarPage: String, CaseIterable, Identifiable {
     case nodes
     case policyGroups
     case routing
+    case aiRouting
     case connections
     case records
     case diagnostics
@@ -29,6 +30,7 @@ enum SidebarPage: String, CaseIterable, Identifiable {
         case .nodes: "配置"
         case .policyGroups: "代理"
         case .routing: "规则"
+        case .aiRouting: "AI 分流测试"
         case .connections: "连接"
         case .records: "日志"
         case .diagnostics: "诊断"
@@ -53,6 +55,7 @@ enum SidebarPage: String, CaseIterable, Identifiable {
         case .nodes: "square.stack.3d.up.fill"
         case .policyGroups: "network"
         case .routing: "arrow.triangle.branch"
+        case .aiRouting: "sparkles"
         case .connections: "point.3.filled.connected.trianglepath.dotted"
         case .records: "doc.plaintext.fill"
         case .diagnostics: "stethoscope"

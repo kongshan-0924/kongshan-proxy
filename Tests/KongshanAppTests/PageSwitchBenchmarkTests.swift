@@ -80,6 +80,7 @@ final class PageSwitchBenchmarkTests: XCTestCase {
         case .nodes: NodesView()
         case .policyGroups: PolicyGroupsView()
         case .routing: RoutingView()
+        case .aiRouting: AIRoutingTestView()
         case .connections: ConnectionsPageView()
         case .records: RecordsPageView()
         case .diagnostics: DiagnosticsView()

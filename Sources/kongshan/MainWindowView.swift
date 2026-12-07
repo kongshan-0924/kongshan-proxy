@@ -120,6 +120,7 @@ struct MainWindowView: View {
                     sidebarButton(.nodes)
                     sidebarButton(.policyGroups)
                     sidebarButton(.routing)
+                    sidebarButton(.aiRouting)
 
                     Spacer().frame(height: 10)
 
@@ -219,6 +220,8 @@ struct MainWindowView: View {
                 PolicyGroupsView()
             case .routing:
                 RoutingView()
+            case .aiRouting:
+                AIRoutingTestView()
             case .connections:
                 ConnectionsPageView()
             case .records:

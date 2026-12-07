@@ -107,6 +107,8 @@ final class AppState {
     typealias NowProvider = @Sendable () -> Date
     typealias ExitDiagnosticsProvider = @Sendable (String) async throws -> ExitDiagnosticsReport
     typealias SiteProbeProvider = @Sendable () async -> [SiteProbeResult]
+    /// (kongshan 本地代理端口，未运行为 nil, 每测完一个站点的回调) → 「AI 分流测试」逐站结果。
+    typealias AIRoutingProvider = @Sendable (UInt16?, @escaping @Sendable (Int, AIRoutingSiteResult) async -> Void) async -> Void
     /// (节点地址, 端口, 直连解析节点域名用的 DNS) → 握手延迟。
     typealias TCPPingProvider = @Sendable (String, Int, [String]) async -> DelayResult
     /// (样本节点地址, 端口, 直连 DNS) → 网关会替目标完成握手时的原因（见 `TCPPinger.gatewayInterception`）。
@@ -319,6 +321,12 @@ final class AppState {
     private(set) var siteProbes: [SiteProbeResult] = []
     private(set) var siteProbesCheckedAt: Date?
     private(set) var isProbingSites = false
+    /// 「AI 分流测试」：按站点名存，界面按 `AIRoutingSite.defaultSites` 的顺序取；检测中还没回来的站点没有条目。
+    private(set) var aiRoutingResults: [String: AIRoutingSiteResult] = [:]
+    private(set) var aiRoutingCheckedAt: Date?
+    private(set) var isTestingAIRouting = false
+    /// 上一次检测是否经 kongshan 本地代理（false 表示代理没开，按系统当前网络测的）。
+    private(set) var aiRoutingViaProxy = false
     private(set) var isTestingAllDelays = false
     private(set) var speedTestProgress = SpeedTestProgress()
     @ObservationIgnored private var speedTestTask: Task<Void, Never>?
@@ -671,6 +679,37 @@ final class AppState {
             SiteProbeResult(target: targets[3], outcome: .ok(statusCode: 200), elapsedMilliseconds: 612)
         ]
         siteProbesCheckedAt = Date(timeIntervalSince1970: 1_820_000_000)
+        applyAIRoutingSnapshotFixture()
+    }
+
+    /// 快照用的「AI 分流测试」结果：只用文档保留地址与示例机构名（公开仓库不带真实出口）。
+    func applyAIRoutingSnapshotFixture() {
+        let v4 = IPGeolocation(country: "Singapore", city: "Singapore", organization: "Example Networks")
+        let v6 = IPGeolocation(country: "Singapore", city: "Singapore", organization: "Example Assets")
+        func trace(_ ip: String) -> CloudflareTrace {
+            CloudflareTrace(ip: ip, loc: "SG", colo: "SIN", http: "http/2", tls: "TLSv1.3", warp: "off")
+        }
+        func ok(_ domain: String, _ ip: String, _ geo: IPGeolocation, _ ms: Int) -> AIRoutingDomainResult {
+            AIRoutingDomainResult(domain: domain, outcome: .success(trace: trace(ip), geolocation: geo), latencyMilliseconds: ms)
+        }
+        let sites = AIRoutingSite.defaultSites
+        let rows: [AIRoutingSiteResult] = [
+            AIRoutingSiteResult(site: sites[0], domains: [ok("chatgpt.com", "203.0.113.37", v4, 70)]),
+            AIRoutingSiteResult(site: sites[1], domains: [ok("sora.com", "203.0.113.37", v4, 81)]),
+            AIRoutingSiteResult(site: sites[2], domains: [ok("openai.com", "203.0.113.37", v4, 337)]),
+            AIRoutingSiteResult(site: sites[3], domains: [
+                ok("claude.ai", "2001:db8:4005:b87e:eec0:4c06:d548:cc45", v6, 340),
+                ok("claude.com", "2001:db8:4005:3c29:547d:5a0e:681b:23e6", v6, 323)
+            ]),
+            AIRoutingSiteResult(site: sites[4], domains: [ok("grok.com", "203.0.113.37", v4, 69)]),
+            AIRoutingSiteResult(site: sites[5], domains: [ok("anthropic.com", "2001:db8:4005:df5d:484e:40ee:6d72:9abb", v6, 285)]),
+            AIRoutingSiteResult(site: sites[6], domains: [
+                AIRoutingDomainResult(domain: "www.perplexity.ai", outcome: .failure("超时"), latencyMilliseconds: nil)
+            ])
+        ]
+        aiRoutingResults = Dictionary(uniqueKeysWithValues: rows.map { ($0.site.name, $0) })
+        aiRoutingViaProxy = true
+        aiRoutingCheckedAt = Date(timeIntervalSince1970: 1_820_000_000)
     }
 
     @ObservationIgnored private let storage: Storage
@@ -744,6 +783,7 @@ final class AppState {
     @ObservationIgnored private let now: NowProvider
     @ObservationIgnored private let exitDiagnosticsProvider: ExitDiagnosticsProvider
     @ObservationIgnored private let siteProbeProvider: SiteProbeProvider
+    @ObservationIgnored private let aiRoutingProvider: AIRoutingProvider
     @ObservationIgnored private let tcpPingProvider: TCPPingProvider
     @ObservationIgnored private let gatewayInterceptionProbe: GatewayInterceptionProbe
     @ObservationIgnored private let urlDelayTester: any URLDelayTesting
@@ -930,6 +970,7 @@ final class AppState {
         clashClientFactory: ClashClientFactory? = nil,
         exitDiagnosticsProvider: ExitDiagnosticsProvider? = nil,
         siteProbeProvider: SiteProbeProvider? = nil,
+        aiRoutingProvider: AIRoutingProvider? = nil,
         tcpPingProvider: TCPPingProvider? = nil,
         gatewayInterceptionProbe: GatewayInterceptionProbe? = nil,
         urlDelayTester: (any URLDelayTesting)? = nil,
@@ -1003,6 +1044,11 @@ final class AppState {
         }
         self.siteProbeProvider = siteProbeProvider ?? {
             await SiteReachabilityProbe.run()
+        }
+        self.aiRoutingProvider = aiRoutingProvider ?? { proxyPort, onResult in
+            let session = AIRoutingTester.session(proxyPort: proxyPort)
+            defer { session.finishTasksAndInvalidate() }
+            await AIRoutingTester.run(loader: AIRoutingTester.loader(session: session), onResult: onResult)
         }
         self.tcpPingProvider = tcpPingProvider ?? { host, port, resolvers in
             await TCPPinger.ping(host: host, port: port, resolvers: resolvers)
@@ -1144,6 +1190,25 @@ final class AppState {
         let results = await siteProbeProvider()
         siteProbes = results
         siteProbesCheckedAt = now()
+    }
+
+    /// 「AI 分流测试」：代理开着就显式经 kongshan 本地代理测（测的是 kongshan 的分流结果）；
+    /// 没开就按系统当前网络测，界面会标明。逐站回填，开测时清空上一次结果。
+    func refreshAIRouting() async {
+        guard !isTestingAIRouting else { return }
+        isTestingAIRouting = true
+        defer { isTestingAIRouting = false }
+        let proxyPort = isOn ? mixedPort : nil
+        aiRoutingViaProxy = proxyPort != nil
+        aiRoutingResults = [:]
+        await aiRoutingProvider(proxyPort) { [weak self] _, result in
+            await self?.receiveAIRoutingResult(result)
+        }
+        aiRoutingCheckedAt = now()
+    }
+
+    private func receiveAIRoutingResult(_ result: AIRoutingSiteResult) {
+        aiRoutingResults[result.site.name] = result
     }
 
     /// 自测结论的一句话总结。区分三种情形，因为给用户的建议完全不同：

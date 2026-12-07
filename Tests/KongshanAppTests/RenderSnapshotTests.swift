@@ -393,6 +393,8 @@ final class RenderSnapshotTests: XCTestCase {
         // 连接页「局域网」分段就是完整共享页（2026-11-09 审计：曾被换成缺端口 / 白名单的简版）。
         render(ConnectionsView(scope: .constant(.lan)).environment(running), name: "user-connections-lan", size: detail)
         render(SubscriptionRulesBrowserView().environment(running), name: "user-routing-subscription", size: detail)
+        // AI 分流测试整张表（含多域名的 Claude 与失败行），窗口高度放不下，单独按内容高度渲染。
+        render(AIRoutingTestView().environment(running), name: "user-ai-routing-full", size: CGSize(width: 772, height: 820))
         // 弹层：与真实弹出时同样挂胶囊按钮。
         render(ManualNodeSheet().environment(running).sheetChrome(), name: "user-sheet-manual", size: CGSize(width: 470, height: 580))
         render(SpeedTestURLSheet().environment(running).sheetChrome(), name: "user-sheet-speedtest", size: CGSize(width: 460, height: 220))
