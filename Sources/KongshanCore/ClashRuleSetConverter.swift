@@ -120,7 +120,8 @@ public enum ClashRuleSetConverter {
         format: SubscriptionRuleProvider.Format,
         entryLimit: Int = SubscriptionInputLimits.ruleSetEntryLimit
     ) throws -> Result {
-        let text = String(decoding: data, as: UTF8.self)
+        var text = String(decoding: data, as: UTF8.self)
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         let lines: [String]
         switch format {
         case .yaml: lines = try payloadLines(yaml: text)

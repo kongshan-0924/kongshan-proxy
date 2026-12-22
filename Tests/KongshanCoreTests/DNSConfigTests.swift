@@ -412,7 +412,7 @@ final class DNSConfigTests: XCTestCase {
         XCTAssertEqual(lanRules[reverseIndex]["server"] as? String, "dns-lan", "有内网 DNS 时反向解析交给它——只有它认得内网网段")
         let bonjour = try XCTUnwrap(lanRules.first { ($0["domain_keyword"] as? [String]) == ["_dns-sd._udp"] })
         XCTAssertEqual(bonjour["server"] as? String, "dns-lan")
-        let fakeIPIndex = try XCTUnwrap(lanRules.firstIndex { $0["server"] as? String == "dns-fakeip" })
+        let fakeIPIndex = try XCTUnwrap(lanRules.lastIndex { $0["server"] as? String == "dns-fakeip" })
         XCTAssertLessThan(reverseIndex, fakeIPIndex, "必须排在兜底规则之前")
 
         let withoutLAN = try json(try ConfigGenerator.generate(input(proxyMode: .tun)))
@@ -564,17 +564,18 @@ final class DNSConfigTests: XCTestCase {
         let rules = try XCTUnwrap((root["dns"] as? [String: Any])?["rules"] as? [[String: Any]])
 
         let mail = try XCTUnwrap(rules.firstIndex { ($0["domain_suffix"] as? [String]) == ["mail.example"] })
+        let vpn = try XCTUnwrap(rules.firstIndex { ($0["domain"] as? [String]) == ["vpn.example"] })
         let bypass = try XCTUnwrap(rules.firstIndex { ($0["domain_suffix"] as? [String]) == ["example"] })
-        XCTAssertEqual(rules[mail]["server"] as? String, "dns-remote")
+        XCTAssertEqual(rules[mail]["server"] as? String, "dns-fakeip", "TUN Fake-IP 下自定义代理规则必须走 dns-fakeip")
+        XCTAssertEqual(rules[vpn]["server"] as? String, "dns-cn", "自定义直连规则必须走 dns-cn 拿真实 IP")
         XCTAssertLessThan(mail, bypass, "自定义代理规则必须排在旁路之前")
 
         // IP CIDR 在解析阶段还没有 IP，塞进 DNS 规则会让内核校验失败，必须跳过。
         XCTAssertNil(rules.first { $0["ip_cidr"] != nil })
-        // 指向 direct 的自定义规则不需要单独截胡：它和旁路的落点本来就一样。
         XCTAssertNil(rules.first { ($0["domain"] as? [String]) == ["vpn.example"] && $0["server"] as? String == "dns-remote" })
 
-        // 与内网规则同理：必须排在 fakeip 之前，否则旁路域名照样掉进假 IP。
-        let fakeIP = try XCTUnwrap(rules.firstIndex { $0["server"] as? String == "dns-fakeip" })
+        // 与内网规则同理：必须排在兜底 fakeip 规则之前，否则旁路域名照样掉进假 IP。
+        let fakeIP = try XCTUnwrap(rules.lastIndex { $0["server"] as? String == "dns-fakeip" })
         XCTAssertLessThan(bypass, fakeIP)
     }
 

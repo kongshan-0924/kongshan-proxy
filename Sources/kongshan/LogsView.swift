@@ -6,38 +6,13 @@ import UniformTypeIdentifiers
 
 struct LogsView: View {
     @Environment(AppState.self) private var state
-    @State private var pausesAutomaticScroll = false
     @State private var exportDocument: TextExportDocument?
     @State private var showsExporter = false
     @State private var isPreparingExport = false
     @State private var filterText = ""
-    @State private var showsProblemsOnly = false
-    @State private var groupsByConnection = false
-    @State private var scrollToBottomTrigger = 0
-    @State private var filterHovered = false
-
-    private var filteredLogs: [LiveLogEntry] {
-        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return state.liveLogs.filter { item in
-            // 「只看问题」是排查时最先按的那一下：几千行里真正有信息量的通常只有几十行。
-            if showsProblemsOnly {
-                guard item.entry.level == .error || item.entry.level == .warning else { return false }
-                guard !item.parsed.isExpectedRuleRejection else { return false }
-            }
-            guard !query.isEmpty else { return true }
-            // 也匹配解析出的主机名：用户想查的通常是"某个域名怎么了"，
-            // 而主机名在正文里的位置和写法各行不一，只匹配整行会漏。
-            if item.entry.message.localizedCaseInsensitiveContains(query) { return true }
-            return item.parsed.host?.localizedCaseInsensitiveContains(query) ?? false
-        }
-    }
 
     var body: some View {
-        // 过滤只算一遍：日志每 200 ms 批量到达一次，body 跟着重算；filteredLogs 是对至多 2000 行的
-        // 全量过滤（含不区分大小写的子串匹配），避免一次求值里被访问多次。
-        let logs = filteredLogs
-        let countText = "\(logs.count) / \(state.liveLogs.count) 行"
-        return VStack(alignment: .leading, spacing: Theme.cardGap) {
+        VStack(alignment: .leading, spacing: Theme.cardGap) {
             // 只有两个小窗：限 2 列平分宽度，宽窗口里不留空列。列宽下限 280：最小窗口（820 宽，内容约 592）
             // 也保持两列，否则两卡竖排把内核日志卡挤到只剩标题行（2026-11-09 最小窗口快照）。
             TileMasonry(minColumnWidth: 280, maxColumns: 2) {
@@ -46,7 +21,11 @@ struct LogsView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
-            kernelLogsCard(logs: logs, countText: countText)
+            KernelLogsCard(
+                filterText: filterText,
+                isPreparingExport: isPreparingExport,
+                onExport: prepareExport
+            )
         }
         .padding(Theme.pagePadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -71,7 +50,52 @@ struct LogsView: View {
         }
     }
 
-    private func kernelLogsCard(logs: [LiveLogEntry], countText: String) -> some View {
+    private func prepareExport() {
+        isPreparingExport = true
+        Task {
+            defer { isPreparingExport = false }
+            do {
+                exportDocument = TextExportDocument(text: try await state.exportLogs())
+                showsExporter = true
+            } catch {
+                state.errorMessage = "准备日志导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+/// 内核日志独立卡片：把对 `state.liveLogs` 的高频观察限制在此视图内，避免每 200ms 拖累上方的警告/事件小窗重算布局。
+private struct KernelLogsCard: View {
+    @Environment(AppState.self) private var state
+    let filterText: String
+    let isPreparingExport: Bool
+    let onExport: () -> Void
+
+    @State private var pausesAutomaticScroll = false
+    @State private var showsProblemsOnly = false
+    @State private var groupsByConnection = false
+    @State private var scrollToBottomTrigger = 0
+    @State private var filterHovered = false
+
+    private var filteredLogs: [LiveLogEntry] {
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return state.liveLogs.filter { item in
+            // 「只看问题」是排查时最先按的那一下：几千行里真正有信息量的通常只有几十行。
+            if showsProblemsOnly {
+                guard item.entry.level == .error || item.entry.level == .warning else { return false }
+                guard !item.parsed.isExpectedRuleRejection else { return false }
+            }
+            guard !query.isEmpty else { return true }
+            // 也匹配解析出的主机名：用户想查的通常是"某个域名怎么了"，
+            // 而主机名在正文里的位置和写法各行不一，只匹配整行会漏。
+            if item.entry.message.localizedCaseInsensitiveContains(query) { return true }
+            return item.parsed.host?.localizedCaseInsensitiveContains(query) ?? false
+        }
+    }
+
+    var body: some View {
+        let logs = filteredLogs
+        let countText = "\(logs.count) / \(state.liveLogs.count) 行"
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 IconTile(symbol: "terminal", size: 22)
@@ -121,7 +145,8 @@ struct LogsView: View {
                         .padding(.vertical, 4)
                     }
                     .scrollIndicators(.automatic)
-                    .onChange(of: state.liveLogs.last?.id) {
+                    // 监听过滤后末行 ID，避免开启「只看问题」或搜索时，无关 info 日志到达把视图强行拉回底部。
+                    .onChange(of: logs.last?.id) {
                         guard !pausesAutomaticScroll, let lastID else { return }
                         proxy.scrollTo(lastID, anchor: .bottom)
                     }
@@ -213,7 +238,7 @@ struct LogsView: View {
             .help("清空当前显示的日志，不影响磁盘上的日志文件")
 
             Button {
-                prepareExport()
+                onExport()
             } label: {
                 Label("导出", systemImage: "square.and.arrow.up")
                     .labelStyle(.titleOnly)
@@ -260,8 +285,7 @@ struct LogsView: View {
                         .id(item.id)
                         .contextMenu {
                             Button("复制消息") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(item.entry.message, forType: .string)
+                                state.copyToPasteboard(item.entry.message)
                             }
                         }
                     if item.id != logs.last?.id {
@@ -276,19 +300,6 @@ struct LogsView: View {
             get: { state.logLevel },
             set: { level in state.setLogLevel(level) }
         )
-    }
-
-    private func prepareExport() {
-        isPreparingExport = true
-        Task {
-            defer { isPreparingExport = false }
-            do {
-                exportDocument = TextExportDocument(text: try await state.exportLogs())
-                showsExporter = true
-            } catch {
-                state.errorMessage = "准备日志导出失败：\(error.localizedDescription)"
-            }
-        }
     }
 }
 

@@ -509,12 +509,19 @@ public enum ConfigGenerator {
         // 拿回来的还可能是本地根本连不通的地址。
         // 与上面的内网规则同理，**必须排在 geosite-cn 与 fakeip 之前**。
         if input.outboundMode == .rule, let settings = try input.routing?.settings.validated() {
-            // 自定义规则里指向代理的域名先截胡。路由上自定义规则优先于旁路，DNS 上也必须
-            // 保持同一优先级：否则 fakeip 模式下这些域名会拿到真实 IP 而不是假 IP，
-            // 失去域名信息后按 IP 匹配路由，就走错出口了。
-            for rule in settings.customRules where rule.enabled && rule.action == .proxy {
+            // 自定义规则在路由上优先于旁路，DNS 上也必须保持同一优先级：
+            // 代理域名在 fakeip 下必须走 dns-fakeip 拿假 IP，避免失去域名信息后按 IP 匹配走错出口；
+            // 直连域名必须走 dns-cn 拿国内真实 IP，避免掉进 fakeip 或绕远走境外 DoH。
+            for rule in settings.customRules where rule.enabled {
                 guard let field = dnsRuleField(for: rule.type) else { continue }
-                rules.append([field: [rule.value], "action": "route", "server": "dns-remote"])
+                switch rule.action {
+                case .proxy:
+                    rules.append([field: [rule.value], "action": "route", "server": useFakeIP ? "dns-fakeip" : "dns-remote"])
+                case .direct:
+                    rules.append([field: [rule.value], "action": "route", "server": "dns-cn"])
+                case .reject:
+                    continue
+                }
             }
             let bypass = splitBypassDomains(settings.bypassDomains)
             var bypassDNS: [String: Any] = ["action": "route", "server": "dns-cn"]
@@ -1044,6 +1051,18 @@ public enum ConfigGenerator {
                 outbounds[index] = Self.redactOutbound(outbounds[index])
             }
             root["outbounds"] = outbounds
+        }
+        // 本地规则集路径含本机用户目录，诊断快照里把主目录前缀压成 ~，避免泄漏用户名。
+        let home = NSHomeDirectory()
+        if !home.isEmpty, var route = root["route"] as? [String: Any],
+           var ruleSets = route["rule_set"] as? [[String: Any]] {
+            for index in ruleSets.indices {
+                if let path = ruleSets[index]["path"] as? String, path.hasPrefix(home) {
+                    ruleSets[index]["path"] = "~" + path.dropFirst(home.count)
+                }
+            }
+            route["rule_set"] = ruleSets
+            root["route"] = route
         }
         return try encode(root)
     }

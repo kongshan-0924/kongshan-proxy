@@ -141,6 +141,7 @@ final class NetworkRepairTests: XCTestCase {
             }
             index = source.index(after: index)
         }
-        throw XCTSkip("未能取出 \(signature) 的函数体")
+        XCTFail("未能取出 \(signature) 的函数体（静态结构守卫提取失败，不得静默跳过）")
+        throw NSError(domain: "NetworkRepairTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "未能取出 \(signature) 的函数体"])
     }
 }

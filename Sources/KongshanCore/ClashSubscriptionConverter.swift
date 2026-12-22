@@ -73,7 +73,7 @@ public enum ClashSubscriptionConverter {
             }
             // 保留组的成员（节点名 / 其他组名 / DIRECT / REJECT），供代理页按策略展示、
             // 生成时解析成对应出站。用 `use:`（proxy-provider）的组没有显式成员，留空＝全部节点。
-            let members = (entry["proxies"] as? [String]) ?? []
+            let members = stringList(entry["proxies"]) ?? []
             guard var group = try? PolicyGroup(name: name, kind: kind).validated(),
                   !seen.contains(group.name) else { continue }
             group.members = members
@@ -92,7 +92,7 @@ public enum ClashSubscriptionConverter {
     /// 解析 Clash 的 `rules:`，保持订阅原顺序（首个命中生效，顺序就是语义）。
     /// 含单条规则、`RULE-SET` 与 `GEOIP`；`MATCH` 另由 `matchTarget(from:)` 取出。
     static func subscriptionRules(from root: [String: Any]) -> [SubscriptionRule] {
-        guard let raw = root["rules"] as? [String] else { return [] }
+        guard let raw = stringList(root["rules"]) else { return [] }
         var seen = Set<String>()
         var rules: [SubscriptionRule] = []
         for line in raw {
@@ -341,7 +341,7 @@ public enum ClashSubscriptionConverter {
                 // 旧写法把前者也当 uTLS 兜底，现在只收内核认得的指纹名，证书指纹自然被挡掉。
                 utlsFingerprint: clientFingerprint(raw) ?? supportedFingerprint(optionalString(raw, "fingerprint")),
                 realityPublicKey: optionalString(reality ?? [:], "public-key"),
-                realityShortID: optionalString(reality ?? [:], "short-id"),
+                realityShortID: try validatedRealityShortID(optionalString(reality ?? [:], "short-id")),
                 // VLESS 以往不带 ALPN（行为不变）；XHTTP 要靠它选 HTTP 版本。
                 alpn: transport?.kind == .xhttp ? alpn(raw, transport: transport) : nil
             )
@@ -482,7 +482,7 @@ public enum ClashSubscriptionConverter {
     private static func alpn(_ raw: [String: Any], transport: TransportOptions?) -> [String]? {
         guard transport == nil || transport?.kind == .xhttp else { return nil }
         let values: [String]
-        if let list = raw["alpn"] as? [String] {
+        if let list = stringList(raw["alpn"]) {
             values = list
         } else if let text = raw["alpn"] as? String {
             values = text.split(separator: ",").map(String.init)
@@ -504,6 +504,29 @@ public enum ClashSubscriptionConverter {
             throw NodeMappingError.unsupportedValue("flow", value ?? "")
         }
         return flow
+    }
+
+    /// Reality 短 ID：最多 16 位十六进制、偶数长度；非法时跳过该坏节点并计入告警，不拖垮整份配置。
+    private static func validatedRealityShortID(_ value: String?) throws -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        let hex = Set("0123456789abcdefABCDEF")
+        guard value.count <= 16, value.count.isMultiple(of: 2), value.allSatisfy(hex.contains) else {
+            throw NodeMappingError.unsupportedValue("short-id", value)
+        }
+        return value
+    }
+
+    /// YAML 列表里可能混入不带引号的纯数字（如节点名 `123` 被 Yams 解析成 Int），
+    /// 直接 `as? [String]` 会让整组/整表丢光；逐项兼容标量转字符串。
+    private static func stringList(_ raw: Any?) -> [String]? {
+        guard let array = raw as? [Any] else { return nil }
+        return array.compactMap { item in
+            if let text = item as? String { return text }
+            if let number = item as? Int { return String(number) }
+            if let number = item as? Double { return String(number) }
+            if let flag = item as? Bool { return flag ? "true" : "false" }
+            return nil
+        }
     }
 
     private static func optionalString(_ raw: [String: Any], _ key: String) -> String? {

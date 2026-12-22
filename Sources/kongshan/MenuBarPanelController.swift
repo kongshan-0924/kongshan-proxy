@@ -299,6 +299,22 @@ extension MenuBarPanelController {
             items[next] = rows
             size = CGSize(width: MenuBarPanelMetrics.subWidth, height: MenuBarPanelMetrics.subChrome + CGFloat(rows.count) * MenuBarPanelMetrics.rowStep - MenuBarPanelMetrics.rowGap)
             panel = makePanel(MenuBarPanelListView(title: "模式", items: rows, level: next, controller: self).environment(state), size: size)
+        case .configs:
+            let rows = state.configItems.map { config in
+                let isCurrent = config.id == state.activeConfigID
+                return MenuBarPanelItem(
+                    id: "config:" + config.id.uuidString,
+                    title: config.name,
+                    symbol: isCurrent ? "checkmark" : "",
+                    value: "\(config.nodeCount)",
+                    enabled: !state.isBusy,
+                    checked: isCurrent,
+                    action: .selectConfig(config.id)
+                )
+            }
+            items[next] = rows
+            size = CGSize(width: MenuBarPanelMetrics.subWidth, height: MenuBarPanelMetrics.subChrome + min(MenuBarPanelMetrics.listMaxHeight, max(MenuBarPanelMetrics.rowHeight, CGFloat(rows.count) * MenuBarPanelMetrics.rowStep - MenuBarPanelMetrics.rowGap)))
+            panel = makePanel(MenuBarPanelListView(title: "切换配置", items: rows, level: next, controller: self).environment(state), size: size)
         case .moreGroups:
             let model = MenuBarPanelModel(state: state)
             let rows = model.groups.dropFirst(3).map { model.groupItem($0) }
@@ -349,7 +365,7 @@ extension MenuBarPanelController {
     func select(_ option: GroupOption, in group: PolicyGroup) async {
         guard group.kind == .selector, option.isAvailable, !state.isBusy else { return }
         let generation = openGeneration
-        await state.select(optionName: option.name, in: group.name)
+        await state.select(option: option, in: group.name)
         // 等待期间用户可能关掉又重开了面板，不能把新开的那个关掉（2026-11-09 审计）。
         if generation == openGeneration { close() }
     }
@@ -369,6 +385,10 @@ extension MenuBarPanelController {
             guard !state.isBusy else { return }
             close()
             Task { @MainActor [state] in await state.setOutboundMode(mode) }
+        case let .selectConfig(id):
+            guard !state.isBusy else { return }
+            close()
+            Task { @MainActor [state] in await state.setActiveConfig(id) }
         case let .option(group, option):
             Task { @MainActor [self] in await select(option, in: group) }
         case .testDelays:
@@ -389,7 +409,7 @@ extension MenuBarPanelController {
         case .quit:
             close()
             NSApplication.shared.terminate(nil)
-        case .modes, .moreGroups, .group, .region: break
+        case .modes, .configs, .moreGroups, .group, .region: break
         }
     }
 

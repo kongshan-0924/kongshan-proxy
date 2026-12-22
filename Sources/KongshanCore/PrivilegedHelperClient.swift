@@ -185,10 +185,15 @@ public actor PrivilegedHelperClient: PrivilegedLaunching {
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < maxSunPath else {
+            close(fd)
+            return nil
+        }
         withUnsafeMutableBytes(of: &addr.sun_path) { buf in
-            let bytes = Array(socketPath.utf8)
             // sun_path 末尾已有 0 填充（C 数组零初始化），只拷贝路径字节。
-            buf.copyBytes(from: bytes)
+            buf.copyBytes(from: pathBytes)
         }
         let result = withUnsafePointer(to: &addr) { addrPtr in
             addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in

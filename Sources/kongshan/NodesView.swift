@@ -190,6 +190,8 @@ struct NodesView: View {
                             .truncationMode(.middle)
                         if let usage = item.usage, let used = usage.usedBytes, let total = usage.totalBytes, total > 0 {
                             usageRow(used: used, total: total, expiresAt: item.usage?.expiresAt)
+                        } else if let expiresAt = item.usage?.expiresAt {
+                            expiryOnlyRow(expiresAt: expiresAt)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -235,17 +237,51 @@ struct NodesView: View {
             .accessibilityValue("\(Int((min(fraction, 1) * 100).rounded()))%")
     }
 
+    private func expiryOnlyRow(expiresAt: Date) -> some View {
+        let remaining = expiresAt.timeIntervalSince(state.currentDate)
+        let badge: (String, Theme.SemanticColors)? = if remaining <= 0 {
+            ("已到期", Theme.danger)
+        } else if remaining <= 7 * 86_400 {
+            ("\(max(1, Int(ceil(remaining / 86_400)))) 天后到期", Theme.warning)
+        } else {
+            nil
+        }
+        return HStack(spacing: 6) {
+            Text("\(Self.compactDateFormatter.string(from: expiresAt)) 到期")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+            if let badge {
+                StatusBadge(text: badge.0, style: badge.1)
+                    .fixedSize()
+            }
+        }
+        .padding(.top, 1)
+    }
+
     private func usageDetail(used: Int64, total: Int64, expiresAt: Date?) -> some View {
         // 0 是有效用量，格式化后为空串时要保留占位，否则「已用 / 总量」缺一半。
         var text = "\(Theme.bytesOrDash(used)) / \(Theme.bytesOrDash(total))"
         if let expiresAt {
             text += " / \(Self.compactDateFormatter.string(from: expiresAt)) 到期"
         }
-        return Text(text)
-            .font(.system(size: 11).monospacedDigit())
-            .foregroundStyle(Theme.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
+        let expiryBadge: (String, Theme.SemanticColors)? = expiresAt.flatMap { date in
+            let remaining = date.timeIntervalSince(state.currentDate)
+            if remaining <= 0 { return ("已到期", Theme.danger) }
+            if remaining <= 7 * 86_400 { return ("\(max(1, Int(ceil(remaining / 86_400)))) 天后到期", Theme.warning) }
+            return nil
+        }
+        return HStack(spacing: 6) {
+            Text(text)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let expiryBadge {
+                StatusBadge(text: expiryBadge.0, style: expiryBadge.1)
+                    .fixedSize()
+            }
+        }
     }
 
     /// 「更新于 2026-11-09 00:20」：原型用 ISO 风格短日期，固定格式不随系统地区变。
@@ -410,6 +446,35 @@ struct NodesView: View {
 
                     if let expiresAt = config.usage?.expiresAt {
                         LabeledContent("到期日", value: Self.compactDateFormatter.string(from: expiresAt))
+                    }
+
+                    if config.isLocal, !state.manualNodes.isEmpty {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("自建节点")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.textSecondary)
+                            ForEach(state.manualNodes) { node in
+                                HStack(spacing: 8) {
+                                    Text(node.name)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Button(role: .destructive) {
+                                        Task { await state.removeManualNode(id: node.id) }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .disabled(state.isBusy)
+                                    .help("删除自建节点「\(node.name)」")
+                                }
+                            }
+                        }
                     }
 
                     HStack(spacing: 8) {

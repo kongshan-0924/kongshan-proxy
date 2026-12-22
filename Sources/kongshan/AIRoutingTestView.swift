@@ -6,23 +6,48 @@ import SwiftUI
 struct AIRoutingTestView: View {
     @Environment(AppState.self) private var state
     @AppStorage("aiRoutingHidesIP") private var hidesIP = false
+    @State private var copiedFeedback = false
 
     var body: some View {
         TilePage {
             TileCard("AI 分流测试", symbol: "sparkles", detail: detail, height: nil) {
                 HStack(spacing: 10) {
+                    if state.aiRoutingIsStale, !state.isTestingAIRouting, !state.aiRoutingResults.isEmpty {
+                        StatusBadge(text: "切换前", style: Theme.warning)
+                            .fixedSize()
+                    }
                     Toggle("隐藏 IP", isOn: $hidesIP)
                         .toggleStyle(.checkbox)
-                        .help("截图分享时把出口 IP 打码")
-                    Button {
-                        Task { await state.refreshAIRouting() }
-                    } label: {
-                        Text("重新测试")
+                        .help("截图或复制分享时把出口 IP 打码")
+                    if let summary = state.aiRoutingPlainTextSummary(hidesIP: hidesIP) {
+                        Button(copiedFeedback ? "已复制" : "复制结果") {
+                            state.copyToPasteboard(summary)
+                            copiedFeedback = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copiedFeedback = false
+                            }
+                        }
+                        .buttonStyle(.pill)
+                        .help("复制纯文本分流测试结果")
                     }
-                    .buttonStyle(.pillProminent)
-                    .keyboardShortcut("r", modifiers: .command)
-                    .disabled(state.isTestingAIRouting)
-                    .help("重新检测全部站点（⌘R）")
+                    if state.isTestingAIRouting {
+                        Button("取消") {
+                            state.cancelAIRoutingTest()
+                        }
+                        .buttonStyle(.pill)
+                        .keyboardShortcut(.cancelAction)
+                        .help("取消正在进行的 AI 分流测试")
+                    } else {
+                        Button {
+                            Task { await state.refreshAIRouting() }
+                        } label: {
+                            Text("重新测试")
+                        }
+                        .buttonStyle(.pillProminent)
+                        .keyboardShortcut("r", modifiers: .command)
+                        .help("重新检测全部站点（⌘R）")
+                    }
                 }
             } content: {
                 AIRoutingTable(hidesIP: hidesIP)

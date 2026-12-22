@@ -25,17 +25,6 @@ struct ConnectionsView: View {
         self._scope = scope
     }
 
-    private var filteredConnections: [ConnectionLiveDetail] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matched = query.isEmpty ? state.connections : state.connections.filter { conn in
-            conn.host.localizedCaseInsensitiveContains(query)
-                || (conn.process?.localizedCaseInsensitiveContains(query) ?? false)
-                || conn.rule.localizedCaseInsensitiveContains(query)
-                || conn.chains.contains(where: { $0.localizedCaseInsensitiveContains(query) })
-        }
-        return matched.sorted(using: sortOrder)
-    }
-
     var body: some View {
         Group {
             // 局域网分段就是完整的共享页（开关、接入方式、端口与来源白名单、已接入设备，设备监控随它启停）。
@@ -43,55 +32,23 @@ struct ConnectionsView: View {
             if scope == .lan {
                 SharingView(parkedDraft: $parkedLANDraft)
             } else {
-                localBody
+                localContainer
             }
         }
         .buttonStyle(.pill)
         .pageTopBar {
-                CapsuleSegmentedPicker(options: ConnectionsPageView.Tab.allCases, selection: $scope) { $0.rawValue }
-                    .fixedSize()
-                Spacer(minLength: 8)
-                if scope == .local {
-                    closeAllButton
-                }
-        }
-        .confirmationDialog(
-            "关闭全部 \(state.connections.count) 条活跃连接？",
-            isPresented: $confirmsCloseAll,
-            titleVisibility: .visible
-        ) {
-            Button("全部关闭", role: .destructive) {
-                Task { await state.closeAllActiveConnections() }
+            CapsuleSegmentedPicker(options: ConnectionsPageView.Tab.allCases, selection: $scope) { $0.rawValue }
+                .fixedSize()
+            Spacer(minLength: 8)
+            if scope == .local {
+                ConnectionsCloseAllButton(confirmsCloseAll: $confirmsCloseAll)
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("进行中的下载和长连接会立即断开，应用通常会自行重连。")
         }
     }
 
-    private var closeAllButton: some View {
-        Button(role: .destructive) {
-            confirmsCloseAll = true
-        } label: {
-            Label {
-                Text("全部关闭")
-            } icon: {
-                Image(systemName: "xmark.circle")
-                    .foregroundStyle(state.connections.isEmpty ? Theme.textTertiary : Theme.danger.icon)
-            }
-            .frame(minWidth: 24, minHeight: 24)
-        }
-        .disabled(state.connections.isEmpty)
-        .accessibilityLabel("关闭全部活跃连接")
-        .help("关闭全部活跃连接")
-    }
-
-    /// 本机分段：连接监控只在它出现时运行，切到局域网分段即停。
-    private var localBody: some View {
-        let list = filteredConnections
-        let nodeNames = state.outboundTagToNodeName
-
-        return VStack(alignment: .leading, spacing: Theme.cardGap) {
+    /// 本机分段外壳：把读取高频 `state.connections` 的表格区隔离到独立子视图，避免每次快照驱动整页顶栏与三个小窗外框重建。
+    private var localContainer: some View {
+        VStack(alignment: .leading, spacing: Theme.cardGap) {
             HStack(spacing: Theme.cardGap) {
                 ActiveConnectionsTile()
                 LiveSpeedTile()
@@ -99,7 +56,18 @@ struct ConnectionsView: View {
             }
             .frame(height: 96)
 
-            bottomArea(list: list, nodeNames: nodeNames)
+            ConnectionsBottomSection(
+                searchText: $searchText,
+                sortOrder: $sortOrder,
+                columnCustomization: $columnCustomization,
+                selection: $selection,
+                buildTable: { list, nodeNames in
+                    AnyView(table(list, nodeNames: nodeNames))
+                },
+                buildDetail: { conn, nodeNames, height in
+                    AnyView(connectionDetailTile(conn, nodeNames: nodeNames, height: height))
+                }
+            )
         }
         .padding(Theme.pagePadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -124,88 +92,6 @@ struct ConnectionsView: View {
                   from: Data(columnCustomizationData.utf8)
               ) else { return }
         columnCustomization = stored
-    }
-
-    // MARK: - 下方表格卡与详情小窗
-
-    @ViewBuilder
-    private func bottomArea(list: [ConnectionLiveDetail], nodeNames: [String: String]) -> some View {
-        let hasConnections = !state.connections.isEmpty && state.status == .on
-        if !hasConnections {
-            tableCard(list: list, nodeNames: nodeNames, fillsHeight: false)
-        } else {
-            GeometryReader { geo in
-                let isWide = geo.size.width >= 820
-                let selectedConn = list.first { selection.contains($0.id) }
-
-                if let selectedConn {
-                    if isWide {
-                        HStack(alignment: .top, spacing: Theme.cardGap) {
-                            tableCard(list: list, nodeNames: nodeNames, fillsHeight: true)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            connectionDetailTile(selectedConn, nodeNames: nodeNames, height: 320)
-                                .frame(width: 280)
-                        }
-                    } else {
-                        VStack(spacing: Theme.cardGap) {
-                            tableCard(list: list, nodeNames: nodeNames, fillsHeight: true)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            connectionDetailTile(selectedConn, nodeNames: nodeNames, height: 180)
-                        }
-                    }
-                } else {
-                    tableCard(list: list, nodeNames: nodeNames, fillsHeight: true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .frame(maxHeight: .infinity)
-        }
-    }
-
-    private func tableCard(list: [ConnectionLiveDetail], nodeNames: [String: String], fillsHeight: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Text("连接")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                Text("\(list.count) 条")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.textSecondary)
-
-                Spacer()
-
-                // 原型：搜索在连接表卡标题行（⌘F 聚焦、Esc 清空）。
-                TopBarSearchField(text: $searchText, prompt: "搜索目标、进程或规则")
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
-
-            Theme.separator.frame(height: 0.5)
-
-            if state.status != .on || state.connections.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                        .font(.system(size: 22))
-                        .foregroundStyle(Theme.textTertiary)
-                    Text("暂无活跃连接")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textSecondary)
-                    Text("开启系统代理或 TUN 后，经过 kongshan 的连接会显示在这里")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            } else if list.isEmpty {
-                TileEmptyNote(text: "未找到匹配“\(searchText)”的连接")
-                    .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil)
-            } else {
-                table(list, nodeNames: nodeNames)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
-        .background(Theme.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func connectionDetailTile(_ conn: ConnectionLiveDetail, nodeNames: [String: String], height: CGFloat) -> some View {
@@ -535,13 +421,151 @@ private struct ActiveConnectionsTile: View {
             Text("\(count)")
                 .font(.system(size: 20, weight: .semibold).monospacedDigit())
                 .foregroundStyle(Theme.textPrimary)
-            Text(state.status == .on ? "系统代理运行中" : "代理未开启")
+            Text(state.activeModesSummaryText)
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.textSecondary)
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .frame(height: 96)
+        .background(Theme.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+/// 顶栏「全部关闭」按钮独立观察连接数，避免连接变化触发父视图整个 `pageTopBar` 重排。
+private struct ConnectionsCloseAllButton: View {
+    @Environment(AppState.self) private var state
+    @Binding var confirmsCloseAll: Bool
+
+    var body: some View {
+        Button(role: .destructive) {
+            confirmsCloseAll = true
+        } label: {
+            Label {
+                Text("全部关闭")
+            } icon: {
+                Image(systemName: "xmark.circle")
+                    .foregroundStyle(state.connections.isEmpty ? Theme.textTertiary : Theme.danger.icon)
+            }
+            .frame(minWidth: 24, minHeight: 24)
+        }
+        .disabled(state.connections.isEmpty)
+        .accessibilityLabel("关闭全部活跃连接")
+        .help("关闭全部活跃连接")
+        .confirmationDialog(
+            "关闭全部 \(state.connections.count) 条活跃连接？",
+            isPresented: $confirmsCloseAll,
+            titleVisibility: .visible
+        ) {
+            Button("全部关闭", role: .destructive) {
+                Task { await state.closeAllActiveConnections() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("进行中的下载和长连接会立即断开，应用通常会自行重连。")
+        }
+    }
+}
+
+/// 连接表与详情小窗：独立观察 `state.connections`，防止每秒推送驱动上方指标卡壳层与顶栏重算。
+private struct ConnectionsBottomSection: View {
+    @Environment(AppState.self) private var state
+    @Binding var searchText: String
+    @Binding var sortOrder: [KeyPathComparator<ConnectionLiveDetail>]
+    @Binding var columnCustomization: TableColumnCustomization<ConnectionLiveDetail>
+    @Binding var selection: Set<ConnectionLiveDetail.ID>
+    let buildTable: ([ConnectionLiveDetail], [String: String]) -> AnyView
+    let buildDetail: (ConnectionLiveDetail, [String: String], CGFloat) -> AnyView
+
+    private var filteredConnections: [ConnectionLiveDetail] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = query.isEmpty ? state.connections : state.connections.filter { conn in
+            conn.host.localizedCaseInsensitiveContains(query)
+                || (conn.process?.localizedCaseInsensitiveContains(query) ?? false)
+                || conn.rule.localizedCaseInsensitiveContains(query)
+                || conn.chains.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+        }
+        return matched.sorted(using: sortOrder)
+    }
+
+    var body: some View {
+        let list = filteredConnections
+        let nodeNames = state.outboundTagToNodeName
+        let hasConnections = !state.connections.isEmpty && state.status == .on
+        if !hasConnections {
+            tableCard(list: list, nodeNames: nodeNames, fillsHeight: false)
+        } else {
+            GeometryReader { geo in
+                let isWide = geo.size.width >= 820
+                let selectedConn = list.first { selection.contains($0.id) }
+
+                if let selectedConn {
+                    if isWide {
+                        HStack(alignment: .top, spacing: Theme.cardGap) {
+                            tableCard(list: list, nodeNames: nodeNames, fillsHeight: true)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            buildDetail(selectedConn, nodeNames, 320)
+                                .frame(width: 280)
+                        }
+                    } else {
+                        VStack(spacing: Theme.cardGap) {
+                            tableCard(list: list, nodeNames: nodeNames, fillsHeight: true)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            buildDetail(selectedConn, nodeNames, 180)
+                        }
+                    }
+                } else {
+                    tableCard(list: list, nodeNames: nodeNames, fillsHeight: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    private func tableCard(list: [ConnectionLiveDetail], nodeNames: [String: String], fillsHeight: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Text("连接")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                Text("\(list.count) 条")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textSecondary)
+
+                Spacer()
+
+                // 原型：搜索在连接表卡标题行（⌘F 聚焦、Esc 清空）。
+                TopBarSearchField(text: $searchText, prompt: "搜索目标、进程或规则")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            Theme.separator.frame(height: 0.5)
+
+            if state.status != .on || state.connections.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 22))
+                        .foregroundStyle(Theme.textTertiary)
+                    Text("暂无活跃连接")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                    Text("开启系统代理或 TUN 后，经过 kongshan 的连接会显示在这里")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textTertiary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else if list.isEmpty {
+                TileEmptyNote(text: "未找到匹配“\(searchText)”的连接")
+                    .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil)
+            } else {
+                buildTable(list, nodeNames)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
         .background(Theme.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }

@@ -118,12 +118,30 @@ public struct CPUAnomalyDetector: Sendable {
 
     /// 喂入一次采样，必要时返回一条待记录的报告。
     public mutating func ingest(_ sample: ProcessResourceSample) -> CPUAnomalyReport? {
-        defer { previous = sample }
-        guard let previous else { return nil }
+        guard let previous else {
+            self.previous = sample
+            return nil
+        }
 
         let interval = sample.capturedAt.timeIntervalSince(previous.capturedAt)
-        // 时钟回拨、睡眠唤醒后的异常间隔一律跳过，不能让它算出天文数字的百分比。
+        // 时钟回拨直接重置锚点；过密采样（≤0.5s）直接跳过且不覆盖 previous，避免持续高频调用吞掉全部样本。
+        if interval <= 0 {
+            self.previous = sample
+            return nil
+        }
         guard interval > 0.5 else { return nil }
+        defer { self.previous = sample }
+
+        // 跨越长休眠间隔（>10 分钟）：若把数小时休眠算进同一个窗口，会稀释均值并虚增异常时长。
+        if interval > 600 {
+            breachStreak = 0
+            recoveryStreak = 0
+            streakAnchor = nil
+            if window != nil {
+                return closeWindow(at: previous.capturedAt)
+            }
+            return nil
+        }
 
         let consumed = sample.totalSeconds - previous.totalSeconds
         guard consumed >= 0 else { return nil }
@@ -303,9 +321,15 @@ public struct DNSStallDetector: Sendable {
     }
 
     /// 解析超时的指纹。内核对 A/AAAA 并发查询，超时会写成
-    /// `(exchange6: context deadline exceeded | exchange4: context deadline exceeded)`。
+    /// `(exchange6: context deadline exceeded | exchange4: context deadline exceeded)` 或带 `lookup ` / `dns`。
+    /// 必须要求命中 DNS 上下文特征，避免把出站 TCP/TLS 建连的 `context deadline exceeded` 误算作 DNS 停摆。
     public static func isResolutionStall(_ line: CoreLogLine) -> Bool {
-        line.message.lowercased().contains("context deadline exceeded")
+        let lower = line.message.lowercased()
+        guard lower.contains("context deadline exceeded") else { return false }
+        return lower.contains("lookup ")
+            || lower.contains("exchange")
+            || lower.contains("dns")
+            || lower.contains("resolve")
     }
 
     /// 判断这次超时卡的是不是**出站节点自己的域名**。
@@ -592,7 +616,12 @@ public struct OutboundFailureDetector: Sendable {
         // `context canceled` 是**配置重载时主动取消旧连接**，不是节点故障。
         // 真机样本里它占 30 条；算进去的话用户每改一次设置就会收到一次"节点故障"误报。
         guard !text.contains("context canceled") else { return false }
-        return failureMarkers.contains { text.contains($0) }
+        if failureMarkers.contains(where: { text.contains($0) }) { return true }
+        // 非 DNS 上下文的 context deadline exceeded 属于出站建连超时（DNS 超时由 DNSStallDetector 单独负责）。
+        if text.lowercased().contains("context deadline exceeded"), !DNSStallDetector.isResolutionStall(line) {
+            return true
+        }
+        return false
     }
 
     /// 建连失败的特征串。

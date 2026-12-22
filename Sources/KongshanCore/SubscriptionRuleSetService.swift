@@ -655,19 +655,19 @@ public actor SubscriptionRuleSetService {
 
     // MARK: - 生产实现
 
-    /// 流式下载，边收边累计，越界立即中止；https 被重定向到 http 直接拦断。
+    /// 流式分块下载，边收边累计，越界立即中止；https 被重定向到 http 优先于状态码直接拦断。
     static func download(_ url: URL, byteLimit: Int, session: URLSession) async throws -> Data {
-        let guardDelegate = InsecureRedirectGuard(originIsSecure: url.scheme?.lowercased() == "https")
-        let (stream, response) = try await session.bytes(from: url, delegate: guardDelegate)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(status) else { throw SubscriptionRuleSetError.invalidStatus(status) }
-        var data = Data()
-        for try await byte in stream {
-            data.append(byte)
-            if data.count > byteLimit { throw SubscriptionRuleSetError.tooLarge(limit: byteLimit) }
+        let response = try await BoundedHTTPDownloader.download(
+            request: URLRequest(url: url),
+            byteLimit: byteLimit,
+            session: session,
+            tooLargeError: { SubscriptionRuleSetError.tooLarge(limit: $0) },
+            insecureRedirectError: { SubscriptionRuleSetError.insecureRedirect($0) }
+        )
+        guard (200...299).contains(response.statusCode) else {
+            throw SubscriptionRuleSetError.invalidStatus(response.statusCode)
         }
-        if let blocked = await guardDelegate.blockedTarget { throw SubscriptionRuleSetError.insecureRedirect(blocked) }
-        return data
+        return response.data
     }
 
     static func coreCompiler(binaryURL: URL) -> Compiler {

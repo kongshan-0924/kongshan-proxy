@@ -54,6 +54,10 @@ struct ExitAnalysisView: View {
             }
         }
         if let summary = state.siteProbeSummary { lines.append("结论：\(summary)") }
+        if let aiSummary = state.aiRoutingPlainTextSummary(hidesIP: false) {
+            lines.append("")
+            lines.append(aiSummary)
+        }
         return lines.joined(separator: "\n")
     }
 }

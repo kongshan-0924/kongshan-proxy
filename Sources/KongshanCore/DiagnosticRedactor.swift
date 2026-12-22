@@ -31,17 +31,19 @@ public enum DiagnosticRedactor {
         }
         if var dns = root["dns"] as? [String: Any] {
             if let servers = dns["servers"] as? [[String: Any]] {
-                dns["servers"] = servers.map { server in
-                    var server = server
-                    if let address = server["server"] as? String { server["server"] = alias(address, &aliases) }
-                    return server
-                }
+                dns["servers"] = servers.map { hideAddresses(in: $0, aliases: &aliases) as? [String: Any] ?? $0 }
             }
             if let rules = dns["rules"] as? [[String: Any]] { dns["rules"] = rules.map(hideRuleValues) }
             root["dns"] = dns
         }
         if var route = root["route"] as? [String: Any] {
             if let rules = route["rules"] as? [[String: Any]] { route["rules"] = rules.map(hideRuleValues) }
+            if var ruleSets = route["rule_set"] as? [[String: Any]] {
+                for index in ruleSets.indices where ruleSets[index]["path"] is String {
+                    ruleSets[index]["path"] = "~/rule-sets/<rule-set-\(index + 1)>.srs"
+                }
+                route["rule_set"] = ruleSets
+            }
             root["route"] = route
         }
         if let inbounds = root["inbounds"] as? [[String: Any]] {

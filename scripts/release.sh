@@ -545,6 +545,8 @@ publish() {
     python3 scripts/leak_guard.py --tree "$tree" --message "$message"$'\n'"$notes" \
         --binary "$app/Contents/MacOS/kongshan" "$app/Contents/MacOS/KongshanHelper" \
             "$intel_app/Contents/MacOS/kongshan" "$intel_app/Contents/MacOS/KongshanHelper" \
+        --third-party-binary "$app/Contents/Resources/sing-box" \
+            "$intel_app/Contents/Resources/sing-box" \
         || fail "私有信息闸门未通过，未推送公开仓库"
 
     local commit

@@ -238,7 +238,7 @@ public actor SystemDNSManager {
         )
         var cleared: [String] = []
         for service in services {
-            let current = try await capture(service: service).servers
+            guard let current = try? await capture(service: service).servers else { continue }
             guard current.contains(server) else { continue }
             let remaining = current.filter { $0 != server }
             _ = try await execute(SystemDNSCommands.set(service: service, servers: remaining))
@@ -274,10 +274,18 @@ public actor SystemDNSManager {
         var stale: [String] = []
         var discovered: [DNSServiceSnapshot] = []
         var refreshedExisting: [DNSServiceSnapshot] = []
+        let belongsToLocation: (String?) -> Bool = { entryLocationID in
+            if let location {
+                return NetworkLocationScope.belongs(entryLocationID, to: location)
+            }
+            // 当前位置不可读时（SCPreferencesCreate 偶发 nil）只认无位置标记的旧快照，绝不覆盖明确属于他处的备份。
+            return entryLocationID == nil
+        }
+
         for service in services {
             let current = try await capture(service: service)
             let inSnapshot = snapshot.services.first {
-                $0.name == service && NetworkLocationScope.belongs($0.locationID, to: location)
+                $0.name == service && belongsToLocation($0.locationID)
             }
 
             if current.servers.contains(server) {
@@ -308,7 +316,7 @@ public actor SystemDNSManager {
         // 合并：snapshot 为基底，refreshedExisting 覆盖当前位置的同名项（保留用户修改），discovered 追加（新服务）。
         // 其他位置的同名项原样保留——它们记的是那个位置的原值。
         var merged = snapshot.services.map { existing in
-            guard NetworkLocationScope.belongs(existing.locationID, to: location) else { return existing }
+            guard belongsToLocation(existing.locationID) else { return existing }
             return refreshedExisting.first { $0.name == existing.name } ?? existing
         }
         for entry in discovered where !merged.contains(where: { NetworkLocationScope.sameSlot($0.slot, entry.slot) }) {

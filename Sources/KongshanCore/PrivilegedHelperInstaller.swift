@@ -335,9 +335,10 @@ public enum PrivilegedHelperInstaller {
             "export PATH=/usr/bin:/bin:/usr/sbin:/sbin",
             // 卸载会删掉 socket 与整个 state 目录：内核不先停就变成 App 再也停不掉的
             // 残留 root 进程（持有 utun/auto_route/被劫持的 DNS）。App 侧已先发 stopTun，
-            // 但 helper 已死/不可达时那条走不通，这里按「完整命令行 == root-only sing-box +
-            // 固定 argv」兜底停一次（§1.4：只匹配 helper 自己 exec 的那条命令行）。
-            "/usr/bin/pkill -f \(shellQuote(installedSingBoxURL.path + " run -c /dev/stdin")) 2>/dev/null || true",
+            // 但 helper 已死/不可达时那条走不通，这里只按进程名 sing-box 逐 PID 核对完整命令行
+            // （绝不用 pkill -f，否则会匹配并先杀掉执行这段脚本的 /bin/sh -c 父进程）。
+            "target=\(shellQuote(installedSingBoxURL.path + " run -c /dev/stdin"))",
+            "for p in $(/usr/bin/pgrep -x sing-box 2>/dev/null || true); do cmd=$(/bin/ps -p \"$p\" -o command= 2>/dev/null || true); case \"$cmd\" in *\"$target\"*) /bin/kill -TERM \"$p\" 2>/dev/null || true ;; esac; done",
             "/bin/launchctl bootout system/\(HelperConstants.daemonLabel) 2>/dev/null || true",
             "/bin/rm -f \(shellQuote(plistPath))",
             "/bin/rm -f \(shellQuote(HelperConstants.socketPath))",

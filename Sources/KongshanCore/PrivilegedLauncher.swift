@@ -225,12 +225,10 @@ enum POSIXConfigPipe {
         defer { close(descriptor) }
 
         let pid = try await launch(fifoURL)
-        let flags = fcntl(descriptor, F_GETFL)
-        guard flags >= 0, fcntl(descriptor, F_SETFL, flags & ~O_NONBLOCK) == 0 else {
-            throw posixError()
-        }
-
-        try await writeAll(data, to: descriptor)
+        // 保持 O_NONBLOCK 并通过 poll + 下游存活检查写入：本进程以 O_RDWR 自持读端以避开
+        // 子进程尚未打开 FIFO 时的竞态，若清除 O_NONBLOCK，下游早退且配置超过管道缓冲时
+        // Darwin.write 将永不收到 EPIPE 而永久死锁。
+        try await writeAll(data, to: descriptor, readerPID: pid)
         return pid
     }
 
@@ -250,17 +248,33 @@ enum POSIXConfigPipe {
         }
     }
 
-    private static func writeAll(_ data: Data, to descriptor: Int32) async throws {
+    static let writeTimeoutSeconds: TimeInterval = 15
+
+    private static func writeAll(
+        _ data: Data,
+        to descriptor: Int32,
+        readerPID: Int32,
+        timeout: TimeInterval = writeTimeoutSeconds
+    ) async throws {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 continuation.resume(with: Result {
-                    try writeAllSynchronously(data, to: descriptor)
+                    try writeAllSynchronously(data, to: descriptor, readerPID: readerPID, timeout: timeout)
                 })
             }
         }
     }
 
-    private static func writeAllSynchronously(_ data: Data, to descriptor: Int32) throws {
+    static func writeAllSynchronously(
+        _ data: Data,
+        to descriptor: Int32,
+        readerPID: Int32 = 0,
+        timeout: TimeInterval = writeTimeoutSeconds
+    ) throws {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(timeout, 0.2) * 1_000_000_000)
+        // 仅当调用方传入的是真实存活进程（返回 0 或 root 进程 EPERM）时启用中途退出探测，
+        // 避免返回占位假 PID 的测试桩在读取期间被误判退出；超时兜底始终生效。
+        let trackLiveness = readerPID > 0 && (Darwin.kill(readerPID, 0) == 0 || errno == EPERM)
         try data.withUnsafeBytes { bytes in
             guard let baseAddress = bytes.baseAddress else { return }
             var offset = 0
@@ -270,14 +284,29 @@ enum POSIXConfigPipe {
                     baseAddress.advanced(by: offset),
                     bytes.count - offset
                 )
+                if count > 0 {
+                    offset += count
+                    continue
+                }
                 if count < 0 {
                     if errno == EINTR { continue }
+                    if errno != EAGAIN && errno != EWOULDBLOCK {
+                        throw posixError()
+                    }
+                }
+                if trackLiveness, Darwin.kill(readerPID, 0) != 0, errno == ESRCH {
+                    throw PrivilegedLauncherError.pipeFailed("内核在读取配置完成前已退出")
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadline {
+                    throw PrivilegedLauncherError.pipeFailed("向内核管道写入配置超时")
+                }
+                let remainingMs = Int32(min(200, max(1, (deadline - now) / 1_000_000)))
+                var pfd = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, remainingMs)
+                if ready < 0 && errno != EINTR {
                     throw posixError()
                 }
-                guard count > 0 else {
-                    throw PrivilegedLauncherError.pipeFailed("管道写入未取得进展")
-                }
-                offset += count
             }
         }
     }

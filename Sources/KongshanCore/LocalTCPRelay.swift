@@ -41,6 +41,7 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.kaysen.kongshan.local-tcp-relay")
     private let lock = NSLock()
     private var listener: NWListener?
+    private var pendingListener: NWListener?
     private var boundPort: UInt16?
     private var targetPort: UInt16?
     private var pairs: [UUID: RelayPair] = [:]
@@ -49,6 +50,7 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
     /// 这样开关共享完全不碰系统代理走的那条 loopback 监听——上一版同端口重绑的做法
     /// 每次切换都会掐断所有正在走代理的连接。
     private var lanListener: NWListener?
+    private var pendingLANListener: NWListener?
     private var lanPort: UInt16?
     private var lanPolicy = LANPeerPolicy()
     private var lanStats: [String: MutableClientStats] = [:]
@@ -113,15 +115,24 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
                 }
                 switch state {
                 case .ready:
-                    self.lock.withLock {
+                    let accepted = self.lock.withLock { () -> Bool in
+                        guard self.pendingListener === candidate else { return false }
+                        self.pendingListener = nil
                         self.listener = candidate
                         self.boundPort = port
+                        return true
                     }
-                    gate.succeed(port)
+                    if accepted {
+                        gate.succeed(port)
+                    } else {
+                        candidate.cancel()
+                        gate.fail(LocalTCPRelayError.listenerCancelled)
+                    }
                 case let .failed(error):
                     candidate.cancel()
                     // ready 之后才失败（网卡被拔等）：清掉记录，否则下次 start 直接返回这个已经不在听的端口（2026-10-25 审计）。
                     self.lock.withLock {
+                        if self.pendingListener === candidate { self.pendingListener = nil }
                         if self.listener === candidate {
                             self.listener = nil
                             self.boundPort = nil
@@ -133,6 +144,9 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
                         gate.fail(LocalTCPRelayError.listenerFailed(error.localizedDescription))
                     }
                 case .cancelled:
+                    self.lock.withLock {
+                        if self.pendingListener === candidate { self.pendingListener = nil }
+                    }
                     gate.fail(LocalTCPRelayError.listenerCancelled)
                 default:
                     break
@@ -141,6 +155,12 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
             candidate.newConnectionHandler = { [weak self] connection in
                 self?.accept(connection, fromLAN: false)
             }
+            let replaced = lock.withLock { () -> NWListener? in
+                let old = pendingListener
+                pendingListener = candidate
+                return old
+            }
+            replaced?.cancel()
             candidate.start(queue: queue)
         }
     }
@@ -184,14 +204,23 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
                 }
                 switch state {
                 case .ready:
-                    self.lock.withLock {
+                    let accepted = self.lock.withLock { () -> Bool in
+                        guard self.pendingLANListener === candidate else { return false }
+                        self.pendingLANListener = nil
                         self.lanListener = candidate
                         self.lanPort = port
+                        return true
                     }
-                    gate.succeed(port)
+                    if accepted {
+                        gate.succeed(port)
+                    } else {
+                        candidate.cancel()
+                        gate.fail(LocalTCPRelayError.listenerCancelled)
+                    }
                 case let .failed(error):
                     candidate.cancel()
                     self.lock.withLock {
+                        if self.pendingLANListener === candidate { self.pendingLANListener = nil }
                         if self.lanListener === candidate {
                             self.lanListener = nil
                             self.lanPort = nil
@@ -203,6 +232,9 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
                         gate.fail(LocalTCPRelayError.listenerFailed(error.localizedDescription))
                     }
                 case .cancelled:
+                    self.lock.withLock {
+                        if self.pendingLANListener === candidate { self.pendingLANListener = nil }
+                    }
                     gate.fail(LocalTCPRelayError.listenerCancelled)
                 default:
                     break
@@ -211,20 +243,27 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
             candidate.newConnectionHandler = { [weak self] connection in
                 self?.accept(connection, fromLAN: true)
             }
+            let replaced = lock.withLock { () -> NWListener? in
+                let old = pendingLANListener
+                pendingLANListener = candidate
+                return old
+            }
+            replaced?.cancel()
             candidate.start(queue: queue)
         }
     }
 
     public func stopLANSharing() {
-        let snapshot: (NWListener?, [RelayPair]) = lock.withLock {
-            let listener = lanListener
+        let snapshot: ([NWListener], [RelayPair]) = lock.withLock {
+            let listeners = [lanListener, pendingLANListener].compactMap { $0 }
             let lanPairs = pairs.values.filter(\.isFromLAN)
             lanListener = nil
+            pendingLANListener = nil
             lanPort = nil
             lanStats.removeAll()
-            return (listener, Array(lanPairs))
+            return (listeners, Array(lanPairs))
         }
-        snapshot.0?.cancel()
+        snapshot.0.forEach { $0.cancel() }
         // 只掐局域网来的连接，本机走系统代理的那些不受影响。
         snapshot.1.forEach { $0.cancel() }
     }
@@ -258,10 +297,12 @@ public final class LocalTCPRelay: LocalTCPRelaying, @unchecked Sendable {
 
     public func stop() {
         let snapshot: ([NWListener], [RelayPair]) = lock.withLock {
-            let listeners = [listener, lanListener].compactMap { $0 }
+            let listeners = [listener, pendingListener, lanListener, pendingLANListener].compactMap { $0 }
             let result = (listeners, Array(pairs.values))
             listener = nil
+            pendingListener = nil
             lanListener = nil
+            pendingLANListener = nil
             boundPort = nil
             lanPort = nil
             targetPort = nil

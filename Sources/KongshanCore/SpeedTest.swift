@@ -230,8 +230,17 @@ enum DirectSocket {
             return .failure(describe(errno))
         }
         if result != 0 {
-            var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let ready = poll(&descriptor, 1, Int32(timeoutMilliseconds))
+            let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(timeoutMilliseconds, 1)) * 1_000_000
+            var ready: Int32 = 0
+            while true {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadline { return .failure("超时") }
+                let remainingMs = Int32(max(1, (deadline - now) / 1_000_000))
+                var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                ready = poll(&descriptor, 1, remainingMs)
+                if ready < 0 && errno == EINTR { continue }
+                break
+            }
             if ready == 0 { return .failure("超时") }
             if ready < 0 { return .failure(describe(errno)) }
             var socketError: Int32 = 0
@@ -295,18 +304,28 @@ enum DirectSocket {
 
 /// 绑物理网卡的最小 DNS（UDP、只查 A 记录）。只给测速解析节点域名用。
 enum DirectDNS {
-    private static let cache = OSAllocatedUnfairLock<[String: (addresses: [IPLiteral], expires: Date)]>(initialState: [:])
+    struct CacheKey: Hashable, Sendable {
+        let host: String
+        let interfaceIndex: UInt32
+        let servers: [String]
+    }
+
+    private static let cache = OSAllocatedUnfairLock<[CacheKey: (addresses: [IPLiteral], expires: Date)]>(initialState: [:])
     /// 一次测速几十上百个节点常共用几个域名；缓存两分钟，免得同一个域名问几十遍。
     static let cacheLifetime: TimeInterval = 120
     static let queryTimeoutMilliseconds = 1_500
 
+    static func clearCache() {
+        cache.withLock { $0.removeAll() }
+    }
+
     static func resolve(host: String, servers: [String], interfaceIndex: UInt32) -> Result<[IPLiteral], DirectDNSFailure> {
-        let key = host.lowercased()
+        let usable = servers.compactMap(IPLiteral.init).filter { $0.family == .v4 }
+        guard !usable.isEmpty else { return .failure(DirectDNSFailure("没有可用的直连 DNS")) }
+        let key = CacheKey(host: host.lowercased(), interfaceIndex: interfaceIndex, servers: usable.map(\.text))
         if let cached = cache.withLock({ $0[key] }), cached.expires > Date() {
             return .success(cached.addresses)
         }
-        let usable = servers.compactMap(IPLiteral.init).filter { $0.family == .v4 }
-        guard !usable.isEmpty else { return .failure(DirectDNSFailure("没有可用的直连 DNS")) }
         var reasons: [String] = []
         for server in usable {
             switch query(host: host, server: server, interfaceIndex: interfaceIndex, timeoutMilliseconds: queryTimeoutMilliseconds) {

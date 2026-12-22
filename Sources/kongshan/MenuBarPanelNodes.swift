@@ -65,6 +65,7 @@ struct MenuBarPanelNodeEntry: Identifiable {
 struct MenuBarPanelNodeSnapshot {
     let group: PolicyGroup
     let selected: String?
+    let selectedOptionID: String?
     let metadata: [UUID: NodeNameMetadata]
     let entries: [MenuBarPanelNodeEntry]
     var isReadOnly: Bool { group.kind == .urltest }
@@ -78,7 +79,11 @@ struct MenuBarPanelNodeSnapshot {
         var seen = Set<String>()
         let options = state.groupOptions(group).filter { seen.insert($0.id).inserted }
         let selected = state.selectedMemberName(in: group.name, options: options)
+        let currentOption = options.first(where: { state.isSelected($0, in: group.name, options: options) })
+            ?? options.first(where: { $0.name == selected })
+        let selectedID = currentOption?.id
         self.selected = selected
+        self.selectedOptionID = selectedID
         if let region {
             entries = region.nodes.sorted(by: MenuBarPanelDirectory.nodePrecedes).map {
                 MenuBarPanelNodeEntry(id: $0.id.uuidString, content: .option(.node($0)))
@@ -96,7 +101,7 @@ struct MenuBarPanelNodeSnapshot {
         func append(_ option: GroupOption, prefix: String) {
             result.append(.init(id: prefix + option.id, content: .option(option)))
         }
-        if let current = options.first(where: { $0.name == selected }) {
+        if let current = currentOption {
             heading("当前节点")
             append(current, prefix: "current:")
         }
@@ -105,7 +110,7 @@ struct MenuBarPanelNodeSnapshot {
             return nil
         }
         let measured = nodes.compactMap { node -> (ProxyNode, Int)? in
-            guard node.name != selected, case let .some(.some(delay)) = state.delays[node.id] else { return nil }
+            guard node.id.uuidString != selectedID, case let .some(.some(delay)) = state.delays[node.id] else { return nil }
             return (node, delay)
         }.sorted { left, right in
             left.1 == right.1 ? MenuBarPanelDirectory.nodePrecedes(left.0, right.0) : left.1 < right.1
@@ -137,6 +142,11 @@ struct MenuBarPanelNodeSnapshot {
         return MenuBarPanelDirectory.nodeTitle(node.name, regionCode: metadata[node.id]?.regionCode ?? "")
     }
 
+    func isSelected(_ option: GroupOption) -> Bool {
+        if let selectedOptionID { return option.id == selectedOptionID }
+        return selected == option.name
+    }
+
     func canSelect(_ option: GroupOption, busy: Bool) -> Bool {
         !isReadOnly && option.isAvailable && !busy
     }
@@ -161,7 +171,14 @@ struct MenuBarPanelNodesView: View {
             Text(snapshot.title).font(.system(size: MenuBarPanelMetrics.smallFont)).foregroundStyle(Theme.menuPanelSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12)
                 .frame(height: 13).padding(.top, 7)
-            if snapshot.contentHeight - MenuBarPanelMetrics.rowGap > MenuBarPanelMetrics.listMaxHeight {
+            if snapshot.entries.isEmpty {
+                Text("暂无可用节点")
+                    .font(.system(size: MenuBarPanelMetrics.smallFont))
+                    .foregroundStyle(Theme.menuPanelSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .frame(height: MenuBarPanelMetrics.rowHeight)
+            } else if snapshot.contentHeight - MenuBarPanelMetrics.rowGap > MenuBarPanelMetrics.listMaxHeight {
                 ScrollView {
                     LazyVStack(spacing: 2) { rows }
                 }
@@ -203,7 +220,7 @@ private struct MenuBarPanelNodeRow: View {
     private var id: String { "option:" + option.id }
 
     var body: some View {
-        let selected = snapshot.selected == option.name
+        let selected = snapshot.isSelected(option)
         let item = MenuBarPanelItem(id: id, title: snapshot.title(for: option),
             enabled: snapshot.canSelect(option, busy: state.isBusy), action: .option(snapshot.group, option))
         Button { controller.activate(item, level: level) } label: {

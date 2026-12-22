@@ -4,14 +4,14 @@ import SwiftUI
 
 // MARK: - 主菜单行模型
 enum MenuBarPanelAction {
-    case power, takeover(ProxyMode), modes, moreGroups, group(PolicyGroup)
-    case outbound(OutboundMode), option(PolicyGroup, GroupOption)
+    case power, takeover(ProxyMode), modes, configs, moreGroups, group(PolicyGroup)
+    case outbound(OutboundMode), selectConfig(UUID), option(PolicyGroup, GroupOption)
     case region(PolicyGroup, MenuBarPanelRegion)
     case testDelays, dashboard, refresh, login, quit
 
     var expands: Bool {
         switch self {
-        case .modes, .moreGroups, .group, .region: true
+        case .modes, .configs, .moreGroups, .group, .region: true
         default: false
         }
     }
@@ -44,18 +44,26 @@ struct MenuBarPanelModel {
         switch state.status {
         case .starting: "正在启动…"
         case .stopping: "正在关闭…"
+        case .failed: "启动失败"
         default: state.isOn ? "已开启" : "已关闭"
         }
     }
     var controlsOpacity: Double { state.isOn ? 1 : 0.4 }
     var sections: [[MenuBarPanelItem]] {
-        let controls = [
+        var controls = [
             MenuBarPanelItem(id: "system", title: "系统代理", symbol: "globe", toggle: state.activeModes.contains(.systemProxy),
                              enabled: !state.isBusy, action: .takeover(.systemProxy)),
             MenuBarPanelItem(id: "tun", title: "TUN", symbol: "shield.lefthalf.filled", toggle: state.activeModes.contains(.tun),
                              enabled: !state.isBusy, action: .takeover(.tun)),
             MenuBarPanelItem(id: "modes", title: "模式", symbol: "slider.horizontal.3", value: state.outboundMode.displayName, action: .modes)
         ]
+        // 仅在多配置时显示快速切换入口，单配置保持原型 454pt 固定高度与行序。
+        if state.configItems.count > 1 {
+            let activeName = state.configItems.first { $0.id == state.activeConfigID }?.name ?? "未选择"
+            controls.append(
+                MenuBarPanelItem(id: "configs", title: "配置", symbol: "square.stack.3d.up", value: activeName, enabled: !state.isBusy, action: .configs)
+            )
+        }
         var policies = groups.prefix(3).enumerated().map { index, group in
             groupItem(group, symbol: ["server.rack", "wand.and.stars", "cpu"][index])
         }
@@ -162,18 +170,30 @@ private struct MenuBarPanelHeader: View {
 private struct MenuBarPanelCurrentNode: View {
     @Environment(AppState.self) private var state
     var body: some View {
-        let group = MenuBarPanelModel(state: state).groups.first
-        let options = group.map(state.groupOptions) ?? []
-        let selected = group.flatMap { state.selectedMemberName(in: $0.name, options: options) }
-        let node = options.first { $0.name == selected }
-        Text(node.map { option in
-            if case let .node(value) = option {
-                return MenuBarPanelDirectory.nodeTitle(value.name, regionCode: state.nodeCatalog.metadataByNodeID[value.id]?.regionCode ?? "")
-            }
-            return option.name
-        } ?? "未选择节点")
-        .font(.system(size: MenuBarPanelMetrics.smallFont)).foregroundStyle(Theme.menuPanelSecondary)
-        .lineLimit(1).truncationMode(.middle)
+        if case let .failed(reason) = state.status, !reason.isEmpty {
+            Text(reason)
+                .font(.system(size: MenuBarPanelMetrics.smallFont))
+                .foregroundStyle(Theme.menuPanelRed)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        } else {
+            let group = MenuBarPanelModel(state: state).groups.first
+            let options = group.map(state.groupOptions) ?? []
+            let selected = group.flatMap { state.selectedMemberName(in: $0.name, options: options) }
+            let node = options.first { $0.name == selected }
+            let base = node.map { option in
+                if case let .node(value) = option {
+                    return MenuBarPanelDirectory.nodeTitle(value.name, regionCode: state.nodeCatalog.metadataByNodeID[value.id]?.regionCode ?? "")
+                }
+                return option.name
+            } ?? "未选择节点"
+            let suffix = state.pendingOtherLocationTakeoverSummary.isEmpty ? "" : " · 他处待还原"
+            Text(base + suffix)
+                .font(.system(size: MenuBarPanelMetrics.smallFont))
+                .foregroundStyle(Theme.menuPanelSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
     }
 }
 

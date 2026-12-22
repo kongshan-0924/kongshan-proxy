@@ -325,8 +325,34 @@ final class AppState {
     private(set) var aiRoutingResults: [String: AIRoutingSiteResult] = [:]
     private(set) var aiRoutingCheckedAt: Date?
     private(set) var isTestingAIRouting = false
-    /// 上一次检测是否经 kongshan 本地代理（false 表示代理没开，按系统当前网络测的）。
+    /// 上一次检测是否经 kongshan 接管（false 表示代理没开，按系统当前网络测的）。
     private(set) var aiRoutingViaProxy = false
+    /// 切换主节点 / 配置 / 出站模式后，已有 AI 分流结果标为「切换前」。
+    private(set) var aiRoutingIsStale = false
+    @ObservationIgnored private var aiRoutingTask: Task<Void, Never>?
+    /// 其他网络位置仍有待还原代理/DNS 时的汇总提示（供菜单栏面板轻提示）。
+    private(set) var pendingOtherLocationTakeoverSummary = ""
+    /// 剪贴板写入闭包：测试注入内存捕获，避免污染宿主机真实剪贴板。
+    @ObservationIgnored var copyToPasteboard: (String) -> Void = { text in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+    /// 订阅到期 / 流量告警本会话去重集合。
+    @ObservationIgnored private var subscriptionHealthNotedKeys: Set<String> = []
+    /// 订阅规则集到期自动重试的连续失败次数，用于指数退避（防断网时每 60 秒死循环）。
+    @ObservationIgnored private var ruleSetExpiryRetryCount = 0
+    /// 活跃接管方式的可读摘要（供连接页等视图使用，避免单开 TUN 时误写「系统代理运行中」）。
+    var activeModesSummaryText: String {
+        guard status == .on else { return "代理未开启" }
+        let hasSystem = activeModes.contains(.systemProxy)
+        let hasTUN = activeModes.contains(.tun)
+        switch (hasSystem, hasTUN) {
+        case (true, true): return "系统代理 + TUN 运行中"
+        case (false, true): return "TUN 运行中"
+        case (true, false): return "系统代理运行中"
+        case (false, false): return "内核运行中"
+        }
+    }
     private(set) var isTestingAllDelays = false
     private(set) var speedTestProgress = SpeedTestProgress()
     @ObservationIgnored private var speedTestTask: Task<Void, Never>?
@@ -524,9 +550,12 @@ final class AppState {
 
     /// 切换生效配置。组选择与延迟按节点归属，换配置即清空；运行中则用新配置热重载。
     func setActiveConfig(_ id: UUID) async {
-        guard id != activeConfigID, configItems.contains(where: { $0.id == id }) else { return }
+        guard !isBusy, id != activeConfigID, configItems.contains(where: { $0.id == id }) else { return }
+        cancelDelayTests()
+        cancelAIRoutingTest()
         let previousConfigID = activeConfigID
         let previousGroupSelections = groupSelections
+        let previousGroupSelectedNodeIDs = groupSelectedNodeIDs
         let previousSelectedNodeID = selectedNodeID
         let previousDelays = delays
         let previousMemory = configSelectionMemory
@@ -540,11 +569,14 @@ final class AppState {
         }
 
         activeConfigID = id
+        ruleSetExpiryRetryCount = 0
         // 复原这个配置上次的选择；没记过就是空的，跟旧行为一致。
         let remembered = configSelectionMemory[id]
         groupSelections = remembered?.groupSelections ?? [:]
+        groupSelectedNodeIDs = [:]
         selectedNodeID = remembered?.nodeID
         delays = [:]
+        if aiRoutingCheckedAt != nil { aiRoutingIsStale = true }
         // 记住的节点可能已经被订阅更新删掉了——`selectFirstNodeIfNeeded` 会兜底选第一个。
         // 记住的策略组成员同理：`resolvedGroupDefaults()` 解析不到的会丢弃。
         selectFirstNodeIfNeeded()
@@ -553,6 +585,7 @@ final class AppState {
             // 否则界面显示新机场、实际流量仍走旧机场，下一次启动还会继续错位。
             activeConfigID = previousConfigID
             groupSelections = previousGroupSelections
+            groupSelectedNodeIDs = previousGroupSelectedNodeIDs
             selectedNodeID = previousSelectedNodeID
             delays = previousDelays
             configSelectionMemory = previousMemory
@@ -781,6 +814,7 @@ final class AppState {
     @ObservationIgnored private let healthVerifier: HealthVerifier
     @ObservationIgnored private let clashClientFactory: ClashClientFactory
     @ObservationIgnored private let now: NowProvider
+    var currentDate: Date { now() }
     @ObservationIgnored private let exitDiagnosticsProvider: ExitDiagnosticsProvider
     @ObservationIgnored private let siteProbeProvider: SiteProbeProvider
     @ObservationIgnored private let aiRoutingProvider: AIRoutingProvider
@@ -1192,19 +1226,70 @@ final class AppState {
         siteProbesCheckedAt = now()
     }
 
-    /// 「AI 分流测试」：代理开着就显式经 kongshan 本地代理测（测的是 kongshan 的分流结果）；
-    /// 没开就按系统当前网络测，界面会标明。逐站回填，开测时清空上一次结果。
+    /// 「AI 分流测试」：代理开着且有本地端口时显式经 mixedPort 测，单开 TUN 时经系统 TUN 接管；
+    /// 没开时按系统当前网络测，界面会标明。逐站回填，开测时清空上一次结果，支持取消。
     func refreshAIRouting() async {
         guard !isTestingAIRouting else { return }
         isTestingAIRouting = true
-        defer { isTestingAIRouting = false }
         let proxyPort = isOn ? mixedPort : nil
-        aiRoutingViaProxy = proxyPort != nil
+        aiRoutingViaProxy = isOn && (proxyPort != nil || activeModes.contains(.tun))
+        aiRoutingIsStale = false
         aiRoutingResults = [:]
-        await aiRoutingProvider(proxyPort) { [weak self] _, result in
-            await self?.receiveAIRoutingResult(result)
+        let provider = aiRoutingProvider
+        let task = Task { [weak self] in
+            await provider(proxyPort) { [weak self] _, result in
+                guard !Task.isCancelled else { return }
+                await self?.receiveAIRoutingResult(result)
+            }
         }
-        aiRoutingCheckedAt = now()
+        aiRoutingTask = task
+        await task.value
+        if aiRoutingTask == task { aiRoutingTask = nil }
+        isTestingAIRouting = false
+        if !task.isCancelled {
+            aiRoutingCheckedAt = now()
+        }
+    }
+
+    func cancelAIRoutingTest() {
+        aiRoutingTask?.cancel()
+        aiRoutingTask = nil
+        isTestingAIRouting = false
+    }
+
+    /// AI 分流测试纯文本摘要，供本页一键复制与诊断页报告复用。
+    func aiRoutingPlainTextSummary(hidesIP: Bool = false) -> String? {
+        guard !aiRoutingResults.isEmpty else { return nil }
+        let modeText = aiRoutingViaProxy ? "经 kongshan 分流" : "按系统当前网络"
+        var lines = ["AI 分流测试（\(modeText)）"]
+        for site in AIRoutingSite.defaultSites {
+            guard let siteResult = aiRoutingResults[site.name] else { continue }
+            for item in siteResult.domains {
+                switch item.outcome {
+                case let .success(trace, geolocation):
+                    let ipText = hidesIP ? Self.maskIPForSummary(trace.ip) : trace.ip
+                    let geo = geolocation?.summary ?? ""
+                    let colo = trace.colo.map { "[\($0)]" } ?? ""
+                    let ms = item.latencyMilliseconds.map { "\($0)ms" } ?? ""
+                    let parts = [ipText, geo, colo, ms].filter { !$0.isEmpty }.joined(separator: " · ")
+                    lines.append("  - \(site.name) (\(item.domain))：\(parts)")
+                case let .failure(reason):
+                    lines.append("  - \(site.name) (\(item.domain))：失败（\(reason)）")
+                }
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func maskIPForSummary(_ ip: String) -> String {
+        if ip.contains(":") {
+            let parts = ip.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count >= 2 else { return "••••" }
+            return "\(parts[0]):\(parts[1]):••••"
+        }
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4 else { return "••••" }
+        return "\(parts[0]).\(parts[1]).*.*"
     }
 
     private func receiveAIRoutingResult(_ result: AIRoutingSiteResult) {
@@ -1305,6 +1390,7 @@ final class AppState {
             }
             isReady = true
             loginItemStatus = await loginItemManager.currentStatus()
+            evaluateSubscriptionHealthNotices()
             await rescheduleSubscriptionUpdates()
             await restoreTakeoverIfNeeded()
         } catch {
@@ -1895,11 +1981,13 @@ final class AppState {
         guard !summaries.isEmpty else {
             guard notedPendingTakeovers[key] != nil else { return }
             notedPendingTakeovers[key] = nil
+            refreshPendingOtherLocationSummary()
             await persistNotedPendingTakeovers()
             return
         }
         guard notedPendingTakeovers[key] != summaries else { return }
         notedPendingTakeovers[key] = summaries
+        refreshPendingOtherLocationSummary()
         await persistNotedPendingTakeovers()
         recordRuntimeEvent(
             level: .warning,
@@ -1908,6 +1996,14 @@ final class AppState {
                 + summaries.joined(separator: "；")
                 + "。切回该位置时 kongshan 会自动还原；若那时 kongshan 没在运行，打开它即可"
         )
+    }
+
+    private func refreshPendingOtherLocationSummary() {
+        let items = notedPendingTakeovers
+            .filter { $0.key.hasSuffix("|其他位置") }
+            .sorted { $0.key < $1.key }
+            .flatMap(\.value)
+        pendingOtherLocationTakeoverSummary = items.joined(separator: "；")
     }
 
     private var notedPendingTakeoversURL: URL {
@@ -1924,6 +2020,7 @@ final class AppState {
             return
         }
         notedPendingTakeovers = decoded
+        refreshPendingOtherLocationSummary()
     }
 
     private func persistNotedPendingTakeovers() async {
@@ -2302,6 +2399,17 @@ final class AppState {
     func removeSubscription(id: UUID) async {
         guard !isBusy, let index = subscriptions.firstIndex(where: { $0.id == id }) else { return }
         let previousActiveContent = activeRuntimeContent
+        let previousSubscriptions = subscriptions
+        let previousNodes = nodes
+        let previousActiveConfigID = activeConfigID
+        let previousSelectedNodeID = selectedNodeID
+        let previousGroups = discoveredPolicyGroups[id]
+        let previousRules = discoveredRules[id]
+        let previousProviders = discoveredRuleProviders[id]
+        let previousMatchTarget = discoveredMatchTargets[id]
+        let previousRuleSetCache = subscriptionRuleSetCache[id]
+        let previousPendingDownload = pendingRuleSetDownloads[id]
+        let previousMemory = configSelectionMemory[id]
         let removedSource = subscriptions[index]
         subscriptions.remove(at: index)
         nodes.removeAll { $0.sourceID == id }
@@ -2322,6 +2430,17 @@ final class AppState {
             errorMessage = nil
             await rescheduleSubscriptionUpdates()
         } catch {
+            subscriptions = previousSubscriptions
+            nodes = previousNodes
+            activeConfigID = previousActiveConfigID
+            selectedNodeID = previousSelectedNodeID
+            discoveredPolicyGroups[id] = previousGroups
+            discoveredRules[id] = previousRules
+            discoveredRuleProviders[id] = previousProviders
+            discoveredMatchTargets[id] = previousMatchTarget
+            subscriptionRuleSetCache[id] = previousRuleSetCache
+            pendingRuleSetDownloads[id] = previousPendingDownload
+            configSelectionMemory[id] = previousMemory
             errorMessage = "删除订阅失败：\(error.localizedDescription)"
             return
         }
@@ -2367,14 +2486,14 @@ final class AppState {
 
     /// 只刷新单个订阅。
     func refreshSubscription(id: UUID) async {
-        guard !isBusy, let index = subscriptions.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, let source = subscriptions.first(where: { $0.id == id }) else { return }
         let previousActiveContent = activeRuntimeContent
-        let source = subscriptions[index]
         do {
             let result = try await subscriptionService.refresh(source)
+            guard let currentIndex = subscriptions.firstIndex(where: { $0.id == id }) else { return }
             if !result.usedCache {
-                subscriptions[index].lastUpdatedAt = now()
-                if let usage = result.usage { subscriptions[index].usage = usage }
+                subscriptions[currentIndex].lastUpdatedAt = now()
+                if let usage = result.usage { subscriptions[currentIndex].usage = usage }
             }
             replaceNodes(result.nodes, for: id)
             discoveredPolicyGroups[id] = result.policyGroups
@@ -2394,6 +2513,7 @@ final class AppState {
             try await persistSubscriptions()
             try await persistSettings()
             errorMessage = nil
+            evaluateSubscriptionHealthNotices()
         } catch {
             errorMessage = "刷新配置失败：\(error.localizedDescription)"
             return
@@ -2405,22 +2525,26 @@ final class AppState {
         notifyOnFailure: Bool,
         automaticOnly: Bool = false
     ) async -> Bool {
-        guard !isBusy else { return true }
+        // 遇忙直接跳过，不当作网络失败去推迟 15 分钟。
+        guard !isBusy else { return false }
         var collectedWarnings: [String] = []
         var failedSubscriptions: [String] = []
+        var updatedSubscriptions: [String] = []
         let previousActiveContent = activeRuntimeContent
-        for index in subscriptions.indices {
-            let source = subscriptions[index]
+        let snapshot = subscriptions
+        for source in snapshot {
             // 定时更新跳过关掉自动更新的订阅；用户主动刷新不受限制。
             if automaticOnly, !source.autoUpdate { continue }
             do {
                 let result = try await subscriptionService.refresh(source)
+                guard let currentIndex = subscriptions.firstIndex(where: { $0.id == source.id }) else { continue }
                 collectedWarnings.append(contentsOf: Self.attributed(result.warnings, to: source.name))
                 if result.usedCache {
                     failedSubscriptions.append(source.name)
                 } else {
-                    subscriptions[index].lastUpdatedAt = now()
-                    if let usage = result.usage { subscriptions[index].usage = usage }
+                    subscriptions[currentIndex].lastUpdatedAt = now()
+                    if let usage = result.usage { subscriptions[currentIndex].usage = usage }
+                    updatedSubscriptions.append(source.name)
                     replaceNodes(result.nodes, for: source.id)
                     discoveredPolicyGroups[source.id] = result.policyGroups
                     discoveredRules[source.id] = result.subscriptionRules
@@ -2442,6 +2566,13 @@ final class AppState {
         selectFirstNodeIfNeeded()
         try? await persistSubscriptions()
         try? await persistSettings()
+        if automaticOnly, !updatedSubscriptions.isEmpty {
+            recordRuntimeEvent(
+                title: "订阅已自动更新",
+                detail: "\(updatedSubscriptions.count) 份：\(updatedSubscriptions.joined(separator: "、"))"
+            )
+        }
+        evaluateSubscriptionHealthNotices()
         await reloadAfterActiveContentChange(from: previousActiveContent)
         if notifyOnFailure, !failedSubscriptions.isEmpty {
             do {
@@ -2695,10 +2826,20 @@ final class AppState {
         guard !isBusy,
               let index = nodes.firstIndex(where: { $0.id == id && $0.sourceID == nil }) else { return }
         let previousActiveContent = activeRuntimeContent
+        let previousNodes = nodes
+        let previousGroupSelections = groupSelections
+        let previousGroupSelectedNodeIDs = groupSelectedNodeIDs
+        let previousActiveConfigID = activeConfigID
+        let previousSelectedNodeID = selectedNodeID
         let removedName = nodes[index].name
         nodes.remove(at: index)
+        for (group, selectedID) in groupSelectedNodeIDs where selectedID == id {
+            groupSelectedNodeIDs[group] = nil
+        }
         for (group, name) in groupSelections where name == removedName {
-            groupSelections[group] = nil
+            if !nodes.contains(where: { $0.name == removedName }) {
+                groupSelections[group] = nil
+            }
         }
         // 自建节点删光后本地配置会消失，若它正生效需另选一个。
         if manualNodes.isEmpty, activeConfigID == Self.localConfigID { activeConfigID = nil }
@@ -2708,10 +2849,55 @@ final class AppState {
             try await persistSettings()
             errorMessage = nil
         } catch {
+            nodes = previousNodes
+            groupSelections = previousGroupSelections
+            groupSelectedNodeIDs = previousGroupSelectedNodeIDs
+            activeConfigID = previousActiveConfigID
+            selectedNodeID = previousSelectedNodeID
             errorMessage = "删除自建节点失败：\(error.localizedDescription)"
             return
         }
         await reloadAfterActiveContentChange(from: previousActiveContent)
+    }
+
+    /// 订阅到期与流量阈值低打扰提醒：已到期、7 天内到期、或用量 ≥ 85% 时记一条告警（每档每订阅本会话仅提醒一次）。
+    func evaluateSubscriptionHealthNotices() {
+        let current = now()
+        for source in subscriptions where source.id == activeConfigID || source.autoUpdate {
+            guard let usage = source.usage else { continue }
+            if let expiresAt = usage.expiresAt {
+                let remaining = expiresAt.timeIntervalSince(current)
+                if remaining <= 0 {
+                    let key = "\(source.id.uuidString):expired"
+                    if subscriptionHealthNotedKeys.insert(key).inserted {
+                        let message = "配置「\(source.name)」已到期，请及时续费或更换订阅"
+                        appendWarning(message)
+                        recordRuntimeEvent(level: .warning, title: "订阅已到期", detail: message)
+                    }
+                } else if remaining <= 7 * 86_400 {
+                    let key = "\(source.id.uuidString):expiring7d"
+                    if subscriptionHealthNotedKeys.insert(key).inserted {
+                        let days = max(1, Int(ceil(remaining / 86_400)))
+                        let message = "配置「\(source.name)」将于 \(days) 天后到期"
+                        appendWarning(message)
+                        recordRuntimeEvent(level: .warning, title: "订阅即将到期", detail: message)
+                    }
+                }
+            }
+            if let used = usage.usedBytes, let total = usage.totalBytes, total > 0 {
+                let ratio = Double(used) / Double(total)
+                if ratio >= 0.85 {
+                    let tier = ratio >= 0.95 ? "quota95" : "quota85"
+                    let key = "\(source.id.uuidString):\(tier)"
+                    if subscriptionHealthNotedKeys.insert(key).inserted {
+                        let percent = Int((min(ratio, 1.0) * 100).rounded())
+                        let message = "配置「\(source.name)」套餐流量已用 \(percent)%（\(Theme.bytesOrDash(used)) / \(Theme.bytesOrDash(total))）"
+                        appendWarning(message)
+                        recordRuntimeEvent(level: .warning, title: "订阅流量接近上限", detail: message)
+                    }
+                }
+            }
+        }
     }
 
     private func reloadAfterActiveContentChange(from previous: ActiveRuntimeContent) async {
@@ -2776,13 +2962,20 @@ final class AppState {
         let catalog = nodeCatalog
         guard !group.members.isEmpty else { return catalog.allTestableOptions }
         let groupNames = Set(displayPolicyGroups.map(\.name))
-        return group.members.compactMap { member in
-            if let node = catalog.testableByName[member] { return .node(node) }
-            if catalog.infoNames.contains(member) { return nil }
-            switch member.uppercased() {
-            case "DIRECT", "REJECT", "REJECT-DROP": return .reference(member)
-            default: return groupNames.contains(member) ? .reference(member) : .unavailable(member)
+        var seen = Set<String>()
+        return group.members.compactMap { member -> GroupOption? in
+            let option: GroupOption
+            if let node = catalog.testableByName[member] {
+                option = .node(node)
+            } else if catalog.infoNames.contains(member) {
+                return nil
+            } else {
+                switch member.uppercased() {
+                case "DIRECT", "REJECT", "REJECT-DROP": option = .reference(member)
+                default: option = groupNames.contains(member) ? .reference(member) : .unavailable(member)
+                }
             }
+            return seen.insert(option.id).inserted ? option : nil
         }
     }
 
@@ -2799,6 +2992,8 @@ final class AppState {
     @ObservationIgnored private(set) var configSelectionMemory: [UUID: ConfigSelectionMemory] = [:]
 
     private(set) var groupSelections: [String: String] = [:]
+    /// 同名节点消歧：按组记住精确选中的节点 UUID（兼容只按名字落盘的 `groupSelections`）。
+    private(set) var groupSelectedNodeIDs: [String: UUID] = [:]
 
     /// 某组当前选中的成员名；未记录时回退默认（手动选择用全局节点，其余用首个成员）。
     /// 只在存下的选择仍是当前有效成员时才采用——否则（如升级前存的是旧 UUID）回退默认，
@@ -2810,6 +3005,10 @@ final class AppState {
 
     /// 已经算过成员的界面路径复用该结果，避免每张节点卡片再次重建节点名索引。
     func selectedMemberName(in group: String, options: [GroupOption]) -> String? {
+        if let selectedID = groupSelectedNodeIDs[group],
+           let matched = options.first(where: { if case let .node(n) = $0 { return n.id == selectedID } else { return false } }) {
+            return matched.name
+        }
         if let name = groupSelections[group], options.contains(where: { $0.name == name }) {
             return name
         }
@@ -2827,12 +3026,35 @@ final class AppState {
 
     /// 选中成员是节点时返回它（供托盘/副标题展示）；是子组则返回 nil。
     func selectedNode(in group: String) -> ProxyNode? {
+        if let selectedID = groupSelectedNodeIDs[group],
+           let node = activeConfigNodes.first(where: { $0.id == selectedID }) {
+            return node
+        }
         guard let name = selectedMemberName(in: group) else { return nil }
         return activeConfigNodes.first { $0.name == name }
     }
 
     func isSelected(_ option: GroupOption, in group: String) -> Bool {
-        selectedMemberName(in: group) == option.name
+        let options = displayPolicyGroups.first { $0.name == group }.map(groupOptions) ?? []
+        return isSelected(option, in: group, options: options)
+    }
+
+    /// 同名节点消歧判定：若同组存在多个同名节点，按精确 UUID 选中唯一一行，避免两行同时打勾。
+    func isSelected(_ option: GroupOption, in group: String, options: [GroupOption]) -> Bool {
+        let selectedName = selectedMemberName(in: group, options: options)
+        guard option.name == selectedName else { return false }
+        guard case let .node(node) = option else { return true }
+        let sameNameNodes = options.compactMap { candidate -> ProxyNode? in
+            if case let .node(n) = candidate, n.name == node.name { return n }
+            return nil
+        }
+        guard sameNameNodes.count > 1 else { return true }
+        let isPrimary = group == "手动选择" || group == primaryGroupName
+        let preferredID = groupSelectedNodeIDs[group] ?? (isPrimary ? selectedNodeID : nil)
+        if let preferredID, sameNameNodes.contains(where: { $0.id == preferredID }) {
+            return node.id == preferredID
+        }
+        return sameNameNodes.first?.id == node.id
     }
 
     /// 成员名 → 配置里的出站 tag。节点→节点 tag；DIRECT/REJECT→direct/reject；子组→组名即 tag。
@@ -2848,8 +3070,25 @@ final class AppState {
         }
     }
 
+    /// 按精确成员项切换（支持同名节点按 UUID 精确选择）。
+    func select(option: GroupOption, in group: String) async {
+        switch option {
+        case let .node(node):
+            await select(node, in: group)
+        case let .reference(name):
+            await select(optionName: name, in: group)
+        case .unavailable:
+            return
+        }
+    }
+
     /// 为某策略组切换成员（节点或子组）。「手动选择」选中节点时同步全局当前节点。
     func select(optionName name: String, in group: String) async {
+        let matchedNode = activeConfigNodes.first(where: { $0.name == name })
+        if let matchedNode {
+            await select(matchedNode, in: group)
+            return
+        }
         guard let tag = memberTag(name) else { return }
         if let clashAPIClient, status == .on {
             do {
@@ -2862,29 +3101,44 @@ final class AppState {
             }
         }
         groupSelections[group] = name
-        // 在"主组"(或内置手动选择)里挑节点＝选主节点：同步全局当前节点，供仪表盘与连通性探测使用。
+        groupSelectedNodeIDs[group] = nil
         let isPrimaryPick = group == "手动选择" || group == primaryGroupName
-        if isPrimaryPick, let node = activeConfigNodes.first(where: { $0.name == name }) {
-            selectedNodeID = node.id
-        }
-        // 组选择要落盘，否则重启后按策略分流的选择全部回退。
-        // 切节点是高频操作（用户连续点选多个节点试延迟），用 debounce 合并 500ms 内的多次落盘。
-        // 立即生效靠 Clash API 的 select 已经发出；落盘只关乎重启后恢复，延迟 500ms 无感知。
         schedulePersistSettingsDebounced()
         if isPrimaryPick, status == .on {
+            if aiRoutingCheckedAt != nil { aiRoutingIsStale = true }
             scheduleExitRefreshAfterSwitch(to: name)
         }
     }
 
     func select(_ node: ProxyNode, in group: String) async {
-        await select(optionName: node.name, in: group)
+        let tag = ConfigGenerator.outboundTag(for: node)
+        if let clashAPIClient, status == .on {
+            do {
+                try await clashAPIClient.select(node: tag, in: group)
+                try? await clashAPIClient.closeAllConnections()
+            } catch {
+                errorMessage = "切换 \(group) 失败：\(error.localizedDescription)"
+                return
+            }
+        }
+        groupSelections[group] = node.name
+        groupSelectedNodeIDs[group] = node.id
+        let isPrimaryPick = group == "手动选择" || group == primaryGroupName
+        if isPrimaryPick {
+            selectedNodeID = node.id
+        }
+        schedulePersistSettingsDebounced()
+        if isPrimaryPick, status == .on {
+            if aiRoutingCheckedAt != nil { aiRoutingIsStale = true }
+            scheduleExitRefreshAfterSwitch(to: node.name)
+        }
     }
 
     /// 默认在「主组」里挑节点：有机场组时主组是机场的轮辐主组（如「🚀 节点选择」），
     /// 没有时退到内置「手动选择」。直接硬编码"手动选择"会在机场组模式下 404——
     /// ConfigGenerator 在有机场组时根本不生成「手动选择」出站。
     func select(_ node: ProxyNode) async {
-        await select(optionName: node.name, in: primaryGroupName ?? "手动选择")
+        await select(node, in: primaryGroupName ?? "手动选择")
     }
 
     /// 启动时读取打包内核版本（运行 `sing-box version`），让"关于"页即使没开代理也显示版本号。
@@ -3405,6 +3659,7 @@ final class AppState {
             outboundMode = previous
             return
         }
+        if aiRoutingCheckedAt != nil { aiRoutingIsStale = true }
         try? await persistSettings()
     }
 
@@ -4060,11 +4315,22 @@ final class AppState {
     func setLogLevel(_ level: CoreLogLevel) {
         guard [.info, .warning, .error].contains(level), level != logLevel else { return }
         logLevel = level
-        // 不清空的话旧等级的行仍留在列表里，用户会以为切换没生效。
-        liveLogs.removeAll(keepingCapacity: true)
-        discardPendingLogs()
-        suspendLogMonitoring()
-        resumeLogMonitoringIfNeeded()
+        // 只按展示等级过滤界面缓冲，绝不把内核日志流降级重订到 warning/error——
+        // OutboundFailureDetector 与 ConnectivityPulse 需要持续读取 INFO 级连接行作失败率分母。
+        liveLogs.removeAll { !Self.logLevel($0.entry.level, meets: level) }
+        pendingLogs.removeAll { !Self.logLevel($0.entry.level, meets: level) }
+    }
+
+    private static func logLevel(_ actual: CoreLogLevel, meets minimum: CoreLogLevel) -> Bool {
+        func rank(_ value: CoreLogLevel) -> Int {
+            switch value {
+            case .debug: 0
+            case .info: 1
+            case .warning: 2
+            case .error: 3
+            }
+        }
+        return rank(actual) >= rank(minimum)
     }
 
     func enableDiagnosticMode(duration: TimeInterval = 15 * 60) async {
@@ -5146,10 +5412,12 @@ final class AppState {
             return
         }
 
-        let level = logLevel
+        // 内核推流固定至少订阅 .info（诊断模式下 .debug），保证异常检测器永远拿到建连分母；
+        // 用户在日志页选的 logLevel 只控制入队 liveLogs 的显示门槛。
+        let streamLevel: CoreLogLevel = isDiagnosticModeActive ? .debug : .info
         logTask = Task { [weak self] in
             do {
-                let stream = await client.logStream(level: level)
+                let stream = await client.logStream(level: streamLevel)
                 for try await entry in stream {
                     guard !Task.isCancelled else { return }
                     self?.receiveLog(entry)
@@ -5217,6 +5485,7 @@ final class AppState {
         let live = LiveLogEntry(entry: entry)
         inspectForDNSStall(live.parsed)
         inspectForOutboundFailure(live.parsed)
+        guard Self.logLevel(entry.level, meets: logLevel) else { return }
         pendingLogs.append(live)
         // 单次爆发也不能无限攒：超过上限的部分横竖会被 trim 掉，留着只是白占内存。
         if pendingLogs.count > KernelLogStore.defaultBufferedLineLimit {
@@ -5509,6 +5778,8 @@ final class AppState {
         trafficHistory.removeAll(keepingCapacity: false)
         recentTrafficPoints.removeAll(keepingCapacity: false)
         recentTrafficSampleCount = 0
+        trafficMinuteAccumulator = TrafficMinuteAccumulator()
+        trafficMinutes.removeAll(keepingCapacity: false)
         // 会话累计只在**停止接管**时归零。内核重启（改设置 / 崩溃自愈 / 切配置）
         // 走的是 markRuntimeStarted，那里不能清——跨内核重启保持连续正是这个累计量的意义。
         sessionTraffic.reset()
@@ -5627,6 +5898,7 @@ final class AppState {
         }
         if sourceID == activeConfigID {
             appendWarnings(result.warnings.map { prefix + $0 })
+            ruleSetExpiryRetryCount = result.warnings.isEmpty ? 0 : min(ruleSetExpiryRetryCount + 1, 4)
         }
         if !result.updated.isEmpty {
             recordRuntimeEvent(
@@ -5643,16 +5915,27 @@ final class AppState {
     }
 
     /// 当前配置里最早到期的规则集一到期就后台重下。只在内核运行时动手——没运行时不必更新，
-    /// 下次启动生成配置时会发现过期并安排下载。
+    /// 下次启动生成配置时会发现过期并安排下载。连续失败按 60s → 300s → 900s → 1800s 退避，防断网死循环。
     private func rescheduleRuleSetExpiryTimer() {
         ruleSetExpiryTimer?.cancel()
         ruleSetExpiryTimer = nil
         guard let sourceID = activeConfigID,
               let earliest = activeSubscriptionRuleSets.values.map(\.expiresAt).min() else { return }
-        let delay = max(earliest.timeIntervalSince(now()), 60)
+        let backoffSeconds: TimeInterval = switch ruleSetExpiryRetryCount {
+        case 0: 60
+        case 1: 300
+        case 2: 900
+        default: 1_800
+        }
+        let delay = max(earliest.timeIntervalSince(now()), backoffSeconds)
         ruleSetExpiryTimer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self, self.status == .on, self.activeConfigID == sourceID else { return }
+            guard await self.networkAvailability() else {
+                self.ruleSetExpiryRetryCount = min(self.ruleSetExpiryRetryCount + 1, 4)
+                self.rescheduleRuleSetExpiryTimer()
+                return
+            }
             self.scheduleRuleSetDownload(for: sourceID)
         }
     }
@@ -6321,6 +6604,12 @@ final class AppState {
     }
 
     private func clearRuntimeState() {
+        exitRetryTask?.cancel()
+        exitRetryTask = nil
+        exitDiagnosticsIsStale = false
+        exitDiagnosticsError = nil
+        cancelAIRoutingTest()
+        if aiRoutingCheckedAt != nil { aiRoutingIsStale = true }
         proxyRelay.setTarget(port: nil)
         stopNetworkPathMonitoring()
         monitoredCorePID = nil
@@ -6617,6 +6906,11 @@ final class AppState {
     /// internal：测试直接喂快照。刚睡醒、或同期直连也在大面积失败（本机断网）时，卡住与节点无关，判定作废。
     func checkStalledConnections(_ samples: [StalledConnectionDetector.Sample]) {
         let at = now()
+        // 刚启代理前 20 秒处于批量重连与握手风暴期，不计入卡住告警，避开冷启动偶发误报。
+        if let started = runtimeStartedAt, at.timeIntervalSince(started) < 20 {
+            stalledConnectionDetector.discardPending()
+            return
+        }
         let reports = stalledConnectionDetector.ingest(samples, at: at)
         let direct = connectivityPulse.tallies(from: at.addingTimeInterval(-120), to: at).direct
         if isRecoveringFromSleep() || (direct.attempts >= 3 && direct.failureRate >= 0.5) {
@@ -7055,9 +7349,15 @@ final class AppState {
         guard lanClientsTask == nil else { return }
         lanClientsTask = Task { [weak self] in
             while !Task.isCancelled {
-                await MainActor.run { self?.refreshLANClients() }
+                let visible = await MainActor.run { () -> Bool in
+                    guard let self else { return false }
+                    if self.windowContentIsVisible {
+                        self.refreshLANClients()
+                    }
+                    return self.windowContentIsVisible
+                }
                 guard self != nil else { return }
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(visible ? 1 : 5))
             }
         }
     }

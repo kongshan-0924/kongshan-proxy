@@ -1476,18 +1476,20 @@ final class AppStateTests: XCTestCase {
         fixture.state.startLogMonitoring()
         try await waitUntil { streams.requestCount(level: "info") == 1 }
 
+        // v0.3.7：切换日志页展示等级不再降级内核日志流（避免故障检测器失明），只在 UI 侧过滤显示。
         fixture.state.setLogLevel(.warning)
-        try await waitUntil {
-            streams.terminationCount == 1 && streams.requestCount(level: "warn") == 1
-        }
+        try await Task.sleep(for: .milliseconds(50))
 
         XCTAssertEqual(fixture.state.logLevel, .warning)
-        // 切等级仍然断旧流起新流；关页面则不断流（见上一条用例），停内核才收。
+        XCTAssertEqual(streams.terminationCount, 0)
+        XCTAssertEqual(streams.requestCount(level: "info"), 1)
+        XCTAssertEqual(streams.requestCount(level: "warn"), 0)
+
         fixture.state.stopLogMonitoring()
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(streams.terminationCount, 1)
+        XCTAssertEqual(streams.terminationCount, 0)
         await fixture.state.stop()
-        try await waitUntil { streams.terminationCount == 2 }
+        try await waitUntil { streams.terminationCount == 1 }
     }
 
     func testLogMonitoringDoesNothingWhileProxyIsOff() async throws {

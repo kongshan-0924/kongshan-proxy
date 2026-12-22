@@ -108,11 +108,14 @@ struct CustomRoutingRulesView: View {
             if routingDraft == old {
                 routingDraft = new
             } else {
-                // 草稿脏着时只吸收立即生效的开关，否则「应用」会把刚切的拦截广告 / 订阅规则回退。
+                // 草稿脏着时同步所有立即生效的字段，否则「应用」会把刚加/刚改的规则或开关全部回退抹掉。
                 if old.blockAds != new.blockAds { routingDraft.blockAds = new.blockAds }
                 if old.useSubscriptionRules != new.useSubscriptionRules {
                     routingDraft.useSubscriptionRules = new.useSubscriptionRules
                 }
+                if old.customRules != new.customRules { routingDraft.customRules = new.customRules }
+                if old.sshProxyTargets != new.sshProxyTargets { routingDraft.sshProxyTargets = new.sshProxyTargets }
+                if old.policyGroups != new.policyGroups { routingDraft.policyGroups = new.policyGroups }
             }
         }
     }

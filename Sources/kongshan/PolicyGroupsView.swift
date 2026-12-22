@@ -513,7 +513,7 @@ private struct PolicyMemberCard: View {
             Divider()
 
             if visibleOptions.isEmpty {
-                if searchText.isEmpty {
+                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     TileEmptyNote(text: "当前配置没有节点")
                 } else {
                     TileEmptyNote(text: "未找到匹配「\(searchText)」的节点")
@@ -657,14 +657,14 @@ private struct PolicyMemberCard: View {
 
     @ViewBuilder
     private func memberRow(_ option: GroupOption, delays: [UUID: Int?]) -> some View {
-        let isSelected = option.name == selectedName
+        let isSelected = state.isSelected(option, in: group.name, options: options)
         PolicyMemberRowButton(
             isSelected: isSelected,
             action: {
                 guard isSelectable, option.isAvailable else { return }
                 state.proxyPageClickedMember[group.name] = option.name
-                guard option.name != selectedName else { return }
-                Task { await state.select(optionName: option.name, in: group.name) }
+                guard !isSelected else { return }
+                Task { await state.select(option: option, in: group.name) }
             }
         ) {
             optionRowContent(
@@ -672,6 +672,24 @@ private struct PolicyMemberCard: View {
                 isSelected: isSelected,
                 delay: optionDelay(option, delays: delays)
             )
+        }
+        .contextMenu {
+            if case let .node(node) = option {
+                Button("测试此节点延迟") {
+                    Task { await state.testDelay(node) }
+                }
+                .disabled(state.isTestingAllDelays)
+                Button("复制节点名称") {
+                    state.copyToPasteboard(node.name)
+                }
+                if node.sourceID == nil {
+                    Divider()
+                    Button("删除此自建节点", role: .destructive) {
+                        Task { await state.removeManualNode(id: node.id) }
+                    }
+                    .disabled(state.isBusy)
+                }
+            }
         }
         .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
         .listRowSeparator(.hidden)
@@ -899,6 +917,8 @@ private struct SpeedTestToolbarButton: View {
                     .monospacedDigit()
             } else if state.isTestingAllDelays {
                 Label("取消 \(state.speedTestProgress.label)", systemImage: "xmark.circle")
+                    .labelStyle(.titleAndIcon)
+                    .monospacedDigit()
             } else {
                 Label("测延迟全部", systemImage: "gauge.with.needle")
             }

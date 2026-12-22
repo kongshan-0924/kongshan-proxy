@@ -6,7 +6,7 @@
 #   all：升级内核用。两个架构都编进 Vendor，并把新的 SHA-256 写进 arch_lib.sh。
 #
 # 在哪编（KONGSHAN_BUILD_HOST）：
-#   不设：有 ~/sdk/go 的机器（构建机自己）在本机编；其余机器（MacBook）转到 imac 编，产物取回。
+#   不设：有 ~/sdk/go 或在 M5（Mac17,3）且装有 Go 时在本机编；其余机器转到 m5 编，产物取回。
 #   local：强制本机编，需要 Go 与 Xcode 命令行工具（官方 macOS 版同样 CGO_ENABLED=1）。
 #   <ssh 主机>：转到那台 Mac 编。跳板连不上时自动局域网直连（scripts/remote_lib.sh）。
 # 内核只在构建机上编：Go 工具链与缓存约 5 GB 留在那边；同一台机器编出的产物逐字节一致，
@@ -19,18 +19,25 @@ project_dir=${0:A:h:h}
 cd "$project_dir"
 source "$project_dir/scripts/arch_lib.sh"
 
-version=1.14.4
-upstream_commit=c005f35300ce76427dc285481ec5695f5b179cd2
+version=1.14.10
+upstream_commit=b6687472371b340a3eb800beeba34d899c5df659
 # 与官方该版本 macOS 构建同一个 Go（.github/workflows/build.yml 的 go-version）；本机版本不同时 Go 会自动下载这一版工具链。
-go_toolchain=go1.26.10
+go_toolchain=go1.26.12
 arch=${1:-$(kongshan_singbox_platform)}
 [[ $arch == arm64 || $arch == amd64 || $arch == all ]] || { print -u2 "架构只能是 arm64、amd64 或 all：$arch"; exit 1 }
 
 vendor_path() { [[ $1 == arm64 ]] && print Vendor/sing-box/sing-box || print Vendor/sing-box/sing-box-amd64 }
 
+[[ -d /opt/homebrew/bin ]] && path=(/opt/homebrew/bin $path)
+[[ -d ~/sdk/go/bin ]] && path=(~/sdk/go/bin $path)
+
 build_host=${KONGSHAN_BUILD_HOST:-}
 if [[ -z $build_host ]]; then
-    [[ -x ~/sdk/go/bin/go ]] && build_host=local || build_host=imac
+    if [[ -x ~/sdk/go/bin/go ]] || { command -v go >/dev/null 2>&1 && [[ $(sysctl -n hw.model 2>/dev/null || true) == Mac17,3 ]]; }; then
+        build_host=local
+    else
+        build_host=m5
+    fi
 fi
 
 if [[ $arch == all ]]; then

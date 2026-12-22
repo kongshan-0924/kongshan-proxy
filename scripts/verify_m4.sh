@@ -31,7 +31,8 @@ file "$app_binary" | grep -q "$host_arch" || fail "app executable is not $host_a
 file "$core_binary" | grep -q "$host_arch" || fail "sing-box is not $host_arch"
 codesign --verify --deep --strict --verbose=2 "$app_path"
 plutil -lint "$app_path/Contents/Info.plist"
-"$core_binary" version | grep -q 'sing-box version 1.14.4-xhttp' || fail "unexpected sing-box version"
+expected_core="$(awk -F= '/^version=/{print $2; exit}' "$project_dir/scripts/build_sing_box.sh")-xhttp"
+"$core_binary" version | grep -q "sing-box version $expected_core" || fail "unexpected sing-box version (expected $expected_core)"
 # 免密码助手安装时要算内置内核的 cdhash，没签名就按设计拒绝安装（官方 amd64 包不带签名，见 build_app.sh）。
 codesign -dv --verbose=4 "$core_binary" 2>&1 | grep '^CDHash=' >/dev/null || { print -u2 -- "内置 sing-box 没有签名，免密码助手将无法安装"; exit 1; }
 
@@ -89,7 +90,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$verification_home"
+mkdir -p "$verification_home" "$support_dir"
+if [[ ${KONGSHAN_VERIFY_INJECT_RECOVERY:-0} == 1 ]]; then
+    print -r -- '{"capturedAt":0,"services":[]}' > "$support_dir/proxy-recovery.json"
+fi
 KONGSHAN_TEST_SUPPORT_DIRECTORY="$support_dir" \
     CFFIXED_USER_HOME="$verification_home" \
     "$app_binary" >"$app_stdout" 2>"$app_stderr" &
@@ -105,10 +109,6 @@ kill -0 "$app_pid" 2>/dev/null || fail "release app exited during launch"
 sleep ${KONGSHAN_VERIFY_SETTLE_SECONDS:-15}
 
 [[ -d "$support_dir" ]] || fail "app did not use the isolated support directory"
-
-if [[ ${KONGSHAN_VERIFY_INJECT_RECOVERY:-0} == 1 ]]; then
-    touch "$support_dir/proxy-recovery.json"
-fi
 
 typeset -a cpu_samples
 max_rss_observed=0

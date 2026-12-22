@@ -44,8 +44,7 @@ struct DiagnosticsView: View {
                 .help("重新检测出口 IP、DNS 与站点可达性")
 
                 Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(ExitAnalysisView.plainTextReport(state: state), forType: .string)
+                    state.copyToPasteboard(ExitAnalysisView.plainTextReport(state: state))
                 } label: {
                     Label("复制报告", systemImage: "doc.on.doc")
                 }

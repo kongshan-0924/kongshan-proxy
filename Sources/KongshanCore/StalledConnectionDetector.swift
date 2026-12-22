@@ -66,9 +66,11 @@ public struct StalledConnectionDetector: Sendable {
     /// 发出数据后这么久还一个字节都没收到，算卡住。正常链路的 TLS 回应在一两秒内；
     /// 真机最慢的正常握手约 1.9 秒（经洛杉矶的节点）。
     public static let stallAge: TimeInterval = 6
-    /// 统计窗口与报告门槛：同一节点 10 分钟内卡住 3 条才报。
+    /// 统计窗口与报告门槛：同一节点 10 分钟内卡住至少 3 条，且占「卡住 + 正常」比例 ≥ 15% 才报。
+    /// 真机 2026-12-16：节点刚启动时 93 条正常、仅 3 条 443 连接 >6 秒（3.1%）即误报节点断了。
     public static let window: TimeInterval = 600
     public static let minimumStalled = 3
+    public static let minimumStallRatio: Double = 0.15
 
     private enum Verdict { case pending, healthy, stalled }
     private struct Tracked {
@@ -112,6 +114,8 @@ public struct StalledConnectionDetector: Sendable {
         var reports: [Report] = []
         for (tag, times) in stalledAt where times.count >= Self.minimumStalled {
             let healthy = healthyAt[tag] ?? []
+            let total = times.count + healthy.count
+            guard Double(times.count) / Double(max(total, 1)) >= Self.minimumStallRatio else { continue }
             reports.append(Report(
                 outboundTag: tag,
                 stalled: times.count,
@@ -127,8 +131,9 @@ public struct StalledConnectionDetector: Sendable {
         return reports.sorted { $0.outboundTag < $1.outboundTag }
     }
 
-    /// 本机网络整体不通、刚从睡眠醒来时调用：那时所有连接都会卡，与节点无关，攒下的判定作废。
+    /// 本机网络整体不通、刚从睡眠醒来时调用：那时所有连接都会卡，与节点无关，攒下的判定和旧连接起点一并作废。
     public mutating func discardPending() {
+        tracked.removeAll()
         stalledAt.removeAll()
         healthyAt.removeAll()
     }

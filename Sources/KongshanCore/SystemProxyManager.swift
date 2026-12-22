@@ -479,7 +479,7 @@ public actor SystemProxyManager {
         )
         var cleared: [String] = []
         for service in services {
-            let state = try await capture(service: service)
+            guard let state = try? await capture(service: service) else { continue }
             let http = Self.pointsAtLoopback(state.http, port: port)
             let https = Self.pointsAtLoopback(state.https, port: port)
             let socks = Self.pointsAtLoopback(state.socks, port: port)

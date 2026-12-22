@@ -118,38 +118,14 @@ public actor SubscriptionService {
     public init(storage: Storage, session: URLSession = SubscriptionService.defaultSession) {
         self.storage = storage
         loader = { url in
-            // 订阅是外部不可信输入，两道门都要在**数据落地之前**生效：
-            //
-            // 1) 体积：`URLSession.data(for:)` 会把整个响应读进内存后才返回，
-            //    机场面板（或劫持者）回一个几 GB 的响应就能把 App 撑爆。改用
-            //    `bytes(for:)` 边收边累计，越界立刻中止，不会读完再判。
-            // 2) 降级重定向：订阅链接通常在 URL 里带鉴权令牌，https→http 的跳转
-            //    会把它明文发出去。用 delegate 在跳转发生**前**拦下。
-            let guardDelegate = InsecureRedirectGuard(originIsSecure: url.scheme?.lowercased() == "https")
-            let (stream, response) = try await session.bytes(
-                for: Self.request(for: url),
-                delegate: guardDelegate
+            let response = try await BoundedHTTPDownloader.download(
+                request: Self.request(for: url),
+                byteLimit: SubscriptionInputLimits.documentByteLimit,
+                session: session,
+                tooLargeError: { SubscriptionServiceError.responseTooLarge(limit: $0) },
+                insecureRedirectError: { SubscriptionServiceError.insecureRedirect(to: $0) }
             )
-            let http = response as? HTTPURLResponse
-            var headers: [String: String] = [:]
-            for (key, value) in http?.allHeaderFields ?? [:] {
-                guard let key = key as? String, let value = value as? String else { continue }
-                headers[key] = value
-            }
-
-            let limit = SubscriptionInputLimits.documentByteLimit
-            var data = Data()
-            data.reserveCapacity(min(limit, 512 * 1024))
-            for try await byte in stream {
-                data.append(byte)
-                if data.count > limit {
-                    throw SubscriptionServiceError.responseTooLarge(limit: limit)
-                }
-            }
-            if let blocked = await guardDelegate.blockedTarget {
-                throw SubscriptionServiceError.insecureRedirect(to: blocked)
-            }
-            return HTTPDownload(data: data, statusCode: http?.statusCode ?? 0, headers: headers)
+            return HTTPDownload(data: response.data, statusCode: response.statusCode, headers: response.headers)
         }
     }
 
@@ -279,5 +255,175 @@ actor InsecureRedirectGuard: NSObject, URLSessionTaskDelegate {
 
     private func record(_ target: String) {
         if blockedTarget == nil { blockedTarget = target }
+    }
+}
+
+/// 分块流式下载器：边收块边检查体积上限（避免逐字节 `for try await byte` 千万次异步迭代开销），
+/// 并内置 https → http 降级重定向拦截且优先于 HTTP 状态码报错。
+enum BoundedHTTPDownloader {
+    struct Response: Sendable {
+        let data: Data
+        let statusCode: Int
+        let headers: [String: String]
+    }
+
+    static func download(
+        request: URLRequest,
+        byteLimit: Int,
+        session: URLSession,
+        tooLargeError: @escaping @Sendable (Int) -> Error,
+        insecureRedirectError: @escaping @Sendable (String) -> Error
+    ) async throws -> Response {
+        let originIsSecure = request.url?.scheme?.lowercased() == "https"
+        let delegate = Delegate(
+            originIsSecure: originIsSecure,
+            byteLimit: byteLimit,
+            tooLargeError: tooLargeError,
+            insecureRedirectError: insecureRedirectError
+        )
+        let workingSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
+        let task = workingSession.dataTask(with: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(task: task, session: workingSession, continuation: continuation)
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private final class Delegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let originIsSecure: Bool
+        private let byteLimit: Int
+        private let tooLargeError: @Sendable (Int) -> Error
+        private let insecureRedirectError: @Sendable (String) -> Error
+
+        private var continuation: CheckedContinuation<Response, Error>?
+        private weak var session: URLSession?
+        private var data = Data()
+        private var statusCode = 0
+        private var headers: [String: String] = [:]
+        private var blockedTarget: String?
+        private var exceededLimit = false
+
+        init(
+            originIsSecure: Bool,
+            byteLimit: Int,
+            tooLargeError: @escaping @Sendable (Int) -> Error,
+            insecureRedirectError: @escaping @Sendable (String) -> Error
+        ) {
+            self.originIsSecure = originIsSecure
+            self.byteLimit = byteLimit
+            self.tooLargeError = tooLargeError
+            self.insecureRedirectError = insecureRedirectError
+            super.init()
+        }
+
+        func start(task: URLSessionDataTask, session: URLSession, continuation: CheckedContinuation<Response, Error>) {
+            lock.withLock {
+                self.session = session
+                self.continuation = continuation
+            }
+            task.resume()
+        }
+
+        private func finish(_ result: Result<Response, Error>) {
+            let (cont, sess) = lock.withLock { () -> (CheckedContinuation<Response, Error>?, URLSession?) in
+                let c = continuation
+                let s = session
+                continuation = nil
+                session = nil
+                return (c, s)
+            }
+            sess?.finishTasksAndInvalidate()
+            cont?.resume(with: result)
+        }
+
+        func urlSession(
+            _: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection _: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            if originIsSecure, let url = request.url, url.scheme?.lowercased() != "https" {
+                lock.withLock {
+                    if blockedTarget == nil { blockedTarget = url.absoluteString }
+                }
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(
+            _: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            let blocked = lock.withLock { blockedTarget }
+            if let blocked {
+                completionHandler(.cancel)
+                finish(.failure(insecureRedirectError(blocked)))
+                return
+            }
+            if let http = response as? HTTPURLResponse {
+                var headerMap: [String: String] = [:]
+                for (key, value) in http.allHeaderFields {
+                    guard let k = key as? String, let v = value as? String else { continue }
+                    headerMap[k] = v
+                }
+                let expected = http.expectedContentLength
+                lock.withLock {
+                    statusCode = http.statusCode
+                    headers = headerMap
+                    if expected > 0 && expected <= Int64(byteLimit) {
+                        data.reserveCapacity(Int(expected))
+                    }
+                }
+                if expected > Int64(byteLimit) {
+                    lock.withLock { exceededLimit = true }
+                    completionHandler(.cancel)
+                    finish(.failure(tooLargeError(byteLimit)))
+                    return
+                }
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let tooLarge = lock.withLock { () -> Bool in
+                if exceededLimit { return true }
+                if data.count + chunk.count > byteLimit {
+                    exceededLimit = true
+                    return true
+                }
+                data.append(chunk)
+                return false
+            }
+            if tooLarge {
+                dataTask.cancel()
+                finish(.failure(tooLargeError(byteLimit)))
+            }
+        }
+
+        func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+            let snapshot = lock.withLock { (blockedTarget, exceededLimit, data, statusCode, headers) }
+            if let blocked = snapshot.0 {
+                finish(.failure(insecureRedirectError(blocked)))
+                return
+            }
+            if snapshot.1 {
+                finish(.failure(tooLargeError(byteLimit)))
+                return
+            }
+            if let error {
+                finish(.failure(error))
+                return
+            }
+            finish(.success(Response(data: snapshot.2, statusCode: snapshot.3, headers: snapshot.4)))
+        }
     }
 }

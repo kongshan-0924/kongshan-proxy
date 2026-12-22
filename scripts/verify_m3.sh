@@ -17,7 +17,7 @@ for test_bundle in $test_bundles; do
     print -- "运行测试包：${test_bundle:t}"
     xcrun xctest "$test_bundle"
 done
-zsh scripts/build_app.sh
+KONGSHAN_KEEP_VERSION=${KONGSHAN_KEEP_VERSION:-1} zsh scripts/build_app.sh
 
 app_path=${KONGSHAN_APP_PATH:-"$project_dir/.build/kongshan.app"}
 app_binary="$app_path/Contents/MacOS/kongshan"
@@ -29,7 +29,8 @@ file "$app_binary" | grep -q "$host_arch"
 file "$core_binary" | grep -q "$host_arch"
 codesign --verify --deep --strict --verbose=2 "$app_path"
 plutil -lint "$app_path/Contents/Info.plist"
-"$core_binary" version | grep -q 'sing-box version 1.14.4-xhttp'
+expected_core="$(awk -F= '/^version=/{print $2; exit}' "$project_dir/scripts/build_sing_box.sh")-xhttp"
+"$core_binary" version | grep -q "sing-box version $expected_core"
 
 verification_dir=$(mktemp -d /tmp/kongshan-m3-verify.XXXXXX)
 geosite_cn="$verification_dir/geosite-cn.srs"
@@ -79,7 +80,7 @@ write_tun_fixture() {
     \"mtu\": 9000,
     \"auto_route\": true,
     \"strict_route\": $strict_route,
-    \"stack\": \"system\",
+    \"stack\": \"gvisor\",
     \"route_exclude_address\": [\"10.0.0.0/8\", \"192.168.0.0/16\"]
   }],
   \"outbounds\": [

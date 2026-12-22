@@ -234,6 +234,43 @@ struct MainWindowView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.canvasBackground)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if activePage != .dashboard, activePage != .records {
+                GlobalErrorBanner()
+            }
+        }
+    }
+}
+
+/// 全局紧凑错误条：仪表盘与日志页已有专属展示区，其余页面（配置 / 代理 / 规则 / 连接 / 设置）
+/// 操作失败时就地给出可读提示，避免只在侧栏角标 +1 却看不到原因。
+private struct GlobalErrorBanner: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        if let message = state.errorMessage, !message.isEmpty {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.danger.icon)
+                Text(message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.danger.text)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("关闭") {
+                    state.dismissError()
+                }
+                .buttonStyle(.pill)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Theme.danger.soft)
+            .overlay(alignment: .top) {
+                Theme.separator.frame(height: 0.5)
+            }
+        }
     }
 }
 

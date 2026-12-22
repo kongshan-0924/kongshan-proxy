@@ -39,10 +39,15 @@ public actor DelayTestKernel: URLDelayTesting {
         let previous = preparing
         let current = Task {
             _ = await previous?.result
+            try Task.checkCancellation()
             try await self.startIfNeeded(nodes: nodes, resolver: resolver)
         }
         preparing = current
-        try await current.value
+        try await withTaskCancellationHandler {
+            try await current.value
+        } onCancel: {
+            current.cancel()
+        }
     }
 
     private func startIfNeeded(nodes: [ProxyNode], resolver: String) async throws {
@@ -64,6 +69,7 @@ public actor DelayTestKernel: URLDelayTesting {
         )
         output.reset()
         let tail = output
+        try Task.checkCancellation()
         let process = SingBoxProcess(binaryURL: binaryURL, logHandler: { tail.append($0.text) })
         try await process.start(config: config)
         self.process = process
@@ -74,13 +80,26 @@ public actor DelayTestKernel: URLDelayTesting {
         let client = ClashAPIClient(controller: URL(string: "http://127.0.0.1:\(port)")!, secret: secret)
         // 几百个出站的配置起来通常不到 1 秒；等控制接口能应答再交出去。
         for _ in 0..<50 {
+            if Task.isCancelled {
+                await stopProcess()
+                throw CancellationError()
+            }
             if (try? await client.version()) != nil {
+                if Task.isCancelled {
+                    await stopProcess()
+                    throw CancellationError()
+                }
                 self.client = client
                 preparedKey = key
                 return
             }
             guard await process.isRunning else { break }
-            try await Task.sleep(for: .milliseconds(100))
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+            } catch {
+                await stopProcess()
+                throw error
+            }
         }
         let detail = output.text
         await stopProcess()
@@ -122,6 +141,10 @@ public actor DelayTestKernel: URLDelayTesting {
     public func shutdown() async {
         idleStop?.cancel()
         idleStop = nil
+        let pending = preparing
+        preparing = nil
+        pending?.cancel()
+        _ = await pending?.result
         await stopProcess()
     }
 

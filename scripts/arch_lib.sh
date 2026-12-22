@@ -36,8 +36,8 @@ kongshan_singbox_vendor_path() {
 # 构建可复现（-trimpath、-buildid= 与固定的 Go 版本），换版本或改补丁后重编并更新这里。
 kongshan_singbox_binary_sha256() {
     case $(kongshan_singbox_platform) in
-        arm64) print 232905956e0662cb8da7f7d68f19ef53369fb657071d939f002f00e313f13cf6 ;;
-        amd64) print 1c1329a836969e9e37d1a61013c47cc5e056ee27397538f17503188e74101202 ;;
+        arm64) print fce97349bd32ee3838404e0e0c487c17512ed19d831f2ca22c75e6d0885eb2db ;;
+        amd64) print b59e6b402d77c0ad020ee271979ffb22a7efba4e561a2c0b8842e6702bb18fbb ;;
         *) return 1 ;;
     esac
 }
